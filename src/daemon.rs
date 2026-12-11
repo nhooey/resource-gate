@@ -1,0 +1,565 @@
+use crate::core::{
+    CapOverride, GateEvent, GateState, PolicyConfig, QueuedRequest, ResourceBudget, compute_budget,
+};
+use crate::jobserver::FifoJobserver;
+use crate::paths::GatePaths;
+use crate::protocol::{
+    ClientRequest, HeavySlotsStatus, STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot,
+};
+use crate::telemetry::{TelemetrySource, now_ms};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+enum DaemonCommand {
+    Acquire {
+        client_id: u64,
+        pid: u32,
+        command: String,
+        reply: Sender<ServerMessage>,
+    },
+    Release {
+        client_id: u64,
+    },
+    SetCap {
+        heavy_slots: Option<usize>,
+        jobserver_tokens: Option<usize>,
+        reset: bool,
+        reply: Sender<ServerMessage>,
+    },
+    TelemetryTick,
+    Shutdown,
+}
+
+/// Handle returned when running the daemon in background (used by integration tests).
+pub struct DaemonHandle {
+    shutdown: Arc<AtomicBool>,
+    tx: Sender<DaemonCommand>,
+    join: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl DaemonHandle {
+    pub fn stop(mut self) -> io::Result<()> {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(DaemonCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("daemon thread panicked"))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.tx.send(DaemonCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub struct DaemonConfig {
+    pub paths: GatePaths,
+    pub policy: PolicyConfig,
+    pub tick_interval: Duration,
+    pub leak_grace: Duration,
+}
+
+/// Start the daemon on a background thread and return a handle once the socket is bound.
+pub fn spawn_daemon(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+) -> io::Result<DaemonHandle> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+
+    let shutdown_clone = shutdown.clone();
+    let tx_clone = tx.clone();
+
+    let join = thread::Builder::new()
+        .name("resource-gate-daemon".to_string())
+        .spawn(move || {
+            run_daemon_inner(
+                config,
+                telemetry,
+                shutdown_clone,
+                tx_clone,
+                rx,
+                Some(ready_tx),
+            )
+        })?;
+
+    ready_rx
+        .recv()
+        .map_err(|_| io::Error::other("daemon failed before startup"))??;
+
+    Ok(DaemonHandle {
+        shutdown,
+        tx,
+        join: Some(join),
+    })
+}
+
+/// Run the daemon in the foreground until `SIGINT`/`SIGTERM` is received.
+pub fn run_daemon_foreground(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+) -> io::Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone())?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone())?;
+
+    let (tx, rx) = mpsc::channel();
+    run_daemon_inner(config, telemetry, shutdown, tx, rx, None)
+}
+
+fn run_daemon_inner(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+    shutdown: Arc<AtomicBool>,
+    tx: Sender<DaemonCommand>,
+    rx: Receiver<DaemonCommand>,
+    ready: Option<mpsc::SyncSender<io::Result<()>>>,
+) -> io::Result<()> {
+    if let Some(parent) = config.paths.socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = config.paths.status_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if config.paths.socket_path.exists() {
+        let _ = fs::remove_file(&config.paths.socket_path);
+    }
+
+    let listener = match UnixListener::bind(&config.paths.socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(r) = ready {
+                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e);
+        }
+    };
+    listener.set_nonblocking(true)?;
+
+    let topology = telemetry.topology();
+    let initial_sample = telemetry.sample();
+    let mut state = GateState::new();
+    let mut budget = compute_budget(
+        &topology,
+        &initial_sample,
+        &config.policy,
+        &state.cap_override,
+    );
+
+    let mut jobserver = match FifoJobserver::create(
+        config.paths.jobserver_fifo.clone(),
+        budget.jobserver_token_target,
+    ) {
+        Ok(js) => js.with_leak_grace(config.leak_grace),
+        Err(e) => {
+            let _ = fs::remove_file(&config.paths.socket_path);
+            if let Some(r) = ready {
+                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e);
+        }
+    };
+
+    let started_at_ms = now_ms();
+    let daemon_pid = std::process::id();
+
+    let snapshot = build_status_snapshot(
+        daemon_pid,
+        started_at_ms,
+        &config.paths,
+        &state,
+        &budget,
+        &jobserver,
+        initial_sample,
+        topology,
+    );
+    let _ = write_status_atomic(&config.paths.status_file, &snapshot);
+
+    if let Some(r) = ready {
+        let _ = r.send(Ok(()));
+    }
+
+    // Accept loop thread.
+    let accept_shutdown = shutdown.clone();
+    let accept_tx = tx.clone();
+    let accept_thread = thread::Builder::new()
+        .name("resource-gate-accept".to_string())
+        .spawn(move || {
+            let mut next_client_id: u64 = 1;
+            while !accept_shutdown.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let client_id = next_client_id;
+                        next_client_id += 1;
+                        let conn_tx = accept_tx.clone();
+                        let _ = thread::Builder::new()
+                            .name(format!("rg-client-{client_id}"))
+                            .spawn(move || handle_client_connection(client_id, stream, conn_tx));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        })?;
+
+    // Periodic telemetry ticker thread.
+    let tick_shutdown = shutdown.clone();
+    let tick_tx = tx.clone();
+    let tick_interval = config.tick_interval;
+    let tick_thread = thread::Builder::new()
+        .name("resource-gate-ticker".to_string())
+        .spawn(move || {
+            while !tick_shutdown.load(Ordering::SeqCst) {
+                thread::sleep(tick_interval);
+                if tick_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if tick_tx.send(DaemonCommand::TelemetryTick).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+    let mut clients: HashMap<u64, Sender<ServerMessage>> = HashMap::new();
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let cmd = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        let (last_sample, pending_events, cap_reply) = match cmd {
+            DaemonCommand::Shutdown => break,
+            DaemonCommand::Acquire {
+                client_id,
+                pid,
+                command,
+                reply,
+            } => {
+                clients.insert(client_id, reply);
+                let sample = telemetry.sample();
+                let new_budget =
+                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
+                let req = QueuedRequest {
+                    id: client_id,
+                    pid,
+                    command,
+                    enqueued_at_ms: now_ms(),
+                };
+                let (next_state, events) = state.enqueue(req, &new_budget);
+                state = next_state;
+                budget = new_budget;
+                (sample, events, None)
+            }
+            DaemonCommand::Release { client_id } => {
+                clients.remove(&client_id);
+                let sample = telemetry.sample();
+                let new_budget =
+                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
+                let (next_state, events) = state.release(client_id, &new_budget);
+                state = next_state;
+                budget = new_budget;
+                (sample, events, None)
+            }
+            DaemonCommand::SetCap {
+                heavy_slots,
+                jobserver_tokens,
+                reset,
+                reply,
+            } => {
+                let next_override = if reset {
+                    CapOverride::default()
+                } else {
+                    CapOverride {
+                        heavy_slots: heavy_slots.or(state.cap_override.heavy_slots),
+                        jobserver_tokens: jobserver_tokens.or(state.cap_override.jobserver_tokens),
+                    }
+                };
+                let prev_budget = budget.clone();
+                let updated_state = state.with_cap_override(next_override);
+                let sample = telemetry.sample();
+                let new_budget = compute_budget(
+                    &topology,
+                    &sample,
+                    &config.policy,
+                    &updated_state.cap_override,
+                );
+                let (next_state, events) =
+                    updated_state.on_budget_update(Some(&prev_budget), &new_budget);
+                state = next_state;
+                budget = new_budget;
+                let _ = jobserver.resize(budget.jobserver_token_target);
+                let msg = ServerMessage::CapUpdated {
+                    heavy_slot_limit: budget.heavy_slot_limit,
+                    jobserver_token_target: budget.jobserver_token_target,
+                };
+                (sample, events, Some((reply, msg)))
+            }
+            DaemonCommand::TelemetryTick => {
+                let sample = telemetry.sample();
+                let prev_budget = budget.clone();
+                let new_budget =
+                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
+                let (next_state, events) = state.on_budget_update(Some(&prev_budget), &new_budget);
+                state = next_state;
+                budget = new_budget;
+                let _ = jobserver.resize(budget.jobserver_token_target);
+                let active_builds = telemetry.count_active_build_processes();
+                let _ = jobserver.check_and_recover_leaks(active_builds, Instant::now());
+                (sample, events, None)
+            }
+        };
+
+        // Write status.json before dispatching client replies so callers observe a consistent snapshot.
+        let snapshot = build_status_snapshot(
+            daemon_pid,
+            started_at_ms,
+            &config.paths,
+            &state,
+            &budget,
+            &jobserver,
+            last_sample,
+            topology,
+        );
+        let _ = write_status_atomic(&config.paths.status_file, &snapshot);
+
+        dispatch_events(&clients, pending_events, &last_sample);
+        if let Some((reply, msg)) = cap_reply {
+            let _ = reply.send(msg);
+        }
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = fs::remove_file(&config.paths.socket_path);
+    let _ = accept_thread.join();
+    let _ = tick_thread.join();
+    Ok(())
+}
+
+fn dispatch_events(
+    clients: &HashMap<u64, Sender<ServerMessage>>,
+    events: Vec<GateEvent>,
+    telemetry: &crate::core::TelemetrySnapshot,
+) {
+    for event in events {
+        match event {
+            GateEvent::Grant {
+                id,
+                qos,
+                active_slots,
+                slot_limit,
+            } => {
+                if let Some(tx) = clients.get(&id) {
+                    let _ = tx.send(ServerMessage::Granted {
+                        slot_id: id,
+                        qos,
+                        active_slots,
+                        slot_limit,
+                    });
+                }
+            }
+            GateEvent::NotifyQueued {
+                id,
+                position,
+                active_slots,
+                slot_limit,
+                reason,
+            } => {
+                if let Some(tx) = clients.get(&id) {
+                    let _ = tx.send(ServerMessage::Queued {
+                        position,
+                        active_slots,
+                        slot_limit,
+                        reason,
+                        memory_pressure: telemetry.memory_pressure,
+                        thermal_state: telemetry.thermal_state,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<DaemonCommand>) {
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => return,
+        Ok(_) => {}
+    }
+
+    let request: ClientRequest = match serde_json::from_str(line.trim()) {
+        Ok(req) => req,
+        Err(err) => {
+            let _ = send_json_line(
+                &mut write_stream,
+                &ServerMessage::Error {
+                    message: format!("invalid request: {err}"),
+                },
+            );
+            return;
+        }
+    };
+
+    match request {
+        ClientRequest::Ping => {
+            let _ = send_json_line(
+                &mut write_stream,
+                &ServerMessage::Pong {
+                    pid: std::process::id(),
+                },
+            );
+        }
+        ClientRequest::SetCap {
+            heavy_slots,
+            jobserver_tokens,
+            reset,
+        } => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx
+                .send(DaemonCommand::SetCap {
+                    heavy_slots,
+                    jobserver_tokens,
+                    reset,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                if let Ok(msg) = reply_rx.recv_timeout(Duration::from_secs(5)) {
+                    let _ = send_json_line(&mut write_stream, &msg);
+                }
+            }
+        }
+        ClientRequest::Acquire { pid, command } => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx
+                .send(DaemonCommand::Acquire {
+                    client_id,
+                    pid,
+                    command,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            // Spawn writer thread to forward Queued/Granted messages to the client socket.
+            let writer_handle = thread::spawn(move || {
+                while let Ok(msg) = reply_rx.recv() {
+                    if send_json_line(&mut write_stream, &msg).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Block reading from the client socket until EOF (clean exit or SIGKILL).
+            // Kernel closes the peer fd immediately on SIGKILL, guaranteeing instant slot release.
+            let mut drain_buf = [0u8; 64];
+            loop {
+                match io::Read::read(&mut reader, &mut drain_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+
+            let _ = tx.send(DaemonCommand::Release { client_id });
+            let _ = writer_handle.join();
+        }
+    }
+}
+
+fn send_json_line(stream: &mut UnixStream, msg: &ServerMessage) -> io::Result<()> {
+    let mut encoded =
+        serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push('\n');
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_status_snapshot(
+    daemon_pid: u32,
+    started_at_ms: u64,
+    paths: &GatePaths,
+    state: &GateState,
+    budget: &ResourceBudget,
+    jobserver: &FifoJobserver,
+    telemetry: crate::core::TelemetrySnapshot,
+    topology: crate::core::HardwareTopology,
+) -> StatusSnapshot {
+    StatusSnapshot {
+        schema_version: STATUS_SCHEMA_VERSION,
+        updated_at_ms: now_ms(),
+        daemon_pid,
+        started_at_ms,
+        socket_path: paths.socket_path.to_string_lossy().into_owned(),
+        jobserver_fifo_path: paths.jobserver_fifo.to_string_lossy().into_owned(),
+        heavy_slots: HeavySlotsStatus {
+            active: state.active_holders.len(),
+            limit: budget.heavy_slot_limit,
+            queued: state.queue.len(),
+            cap_override: state.cap_override.heavy_slots,
+            holders: state.active_holders.clone(),
+            queue: state.queue.iter().cloned().collect(),
+        },
+        jobserver: jobserver.status(state.cap_override.jobserver_tokens),
+        telemetry,
+        topology,
+        recommended_qos: budget.recommended_qos,
+        admission_blocked_reason: budget
+            .admission_block_reason
+            .as_ref()
+            .map(ToString::to_string),
+    }
+}
+
+/// Write `status.json` atomically via sibling temp file + rename so readers never observe partial JSON.
+pub fn write_status_atomic(path: &Path, snapshot: &StatusSnapshot) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("status.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let payload = serde_json::to_vec_pretty(snapshot)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp_path, payload)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
