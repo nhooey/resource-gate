@@ -4,19 +4,20 @@ use crate::core::{
     SamplingConfig, StarvationConfig, SwapHeadroomBands, SwapinBands, SwapoutBands,
     ThermalPolicyConfig,
 };
+use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
-use std::env;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const APP_NAME: &str = "resource-gate";
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Errors returned while loading or validating a YAML configuration file.
 #[derive(Debug)]
 pub enum ConfigError {
-    Io(std::io::Error),
+    Loader(cli_plugin_config::ConfigError),
     Yaml(serde_yaml_ng::Error),
     Validation(String),
 }
@@ -24,18 +25,26 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "failed to read config file: {err}"),
+            Self::Loader(err) => write!(f, "{err}"),
             Self::Yaml(err) => write!(f, "invalid YAML config: {err}"),
             Self::Validation(msg) => write!(f, "invalid config: {msg}"),
         }
     }
 }
 
-impl std::error::Error for ConfigError {}
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Loader(err) => Some(err),
+            Self::Yaml(err) => Some(err),
+            Self::Validation(_) => None,
+        }
+    }
+}
 
-impl From<std::io::Error> for ConfigError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
+impl From<cli_plugin_config::ConfigError> for ConfigError {
+    fn from(value: cli_plugin_config::ConfigError) -> Self {
+        Self::Loader(value)
     }
 }
 
@@ -47,19 +56,8 @@ impl From<serde_yaml_ng::Error> for ConfigError {
 
 /// Resolve the default YAML config file path:
 /// `$XDG_CONFIG_HOME/resource-gate/config.yaml`, falling back to `~/.config/resource-gate/config.yaml`.
-pub fn default_config_path() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("resource-gate").join("config.yaml")
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(home)
-            .join(".config")
-            .join("resource-gate")
-            .join("config.yaml")
-    } else {
-        PathBuf::from(".config")
-            .join("resource-gate")
-            .join("config.yaml")
-    }
+pub fn default_config_path() -> Result<PathBuf, ConfigError> {
+    cli_plugin_config::xdg_config_path(APP_NAME).map_err(ConfigError::from)
 }
 
 fn default_schema_version() -> u32 {
@@ -83,7 +81,7 @@ fn default_warmup() -> Duration {
 pub struct SamplingSection {
     #[serde(with = "humantime_serde")]
     pub tick: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(alias = "rate-window", with = "humantime_serde")]
     pub rate_window: Duration,
     #[serde(with = "humantime_serde")]
     pub warmup: Duration,
@@ -220,18 +218,26 @@ pub struct LegacyThresholdSpec {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LegacyStaticSection {
+    #[serde(alias = "compressor-ratio")]
     pub compressor_ratio: Option<LegacyThresholdSpec>,
+    #[serde(alias = "swap-used-gib")]
     pub swap_used_gib: Option<LegacyThresholdSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemorySection {
+    #[serde(alias = "kernel-level")]
     pub kernel_level: KernelLevelSection,
+    #[serde(alias = "swapin-mib-per-s")]
     pub swapin_mib_per_s: SwapinSection,
+    #[serde(alias = "swapout-mib-per-s")]
     pub swapout_mib_per_s: SwapoutSection,
+    #[serde(alias = "swap-headroom-gib")]
     pub swap_headroom_gib: SwapHeadroomSection,
+    #[serde(alias = "decompress-mib-per-s")]
     pub decompress_mib_per_s: Option<DecompressSection>,
+    #[serde(alias = "legacy-static")]
     pub legacy_static: LegacyStaticSection,
 }
 
@@ -298,7 +304,9 @@ impl Default for RelaxDurationsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HysteresisSection {
+    #[serde(alias = "escalate-after")]
     pub escalate_after: EscalateDurationsSection,
+    #[serde(alias = "relax-after")]
     pub relax_after: RelaxDurationsSection,
 }
 
@@ -306,11 +314,19 @@ pub struct HysteresisSection {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateBudget {
-    #[serde(default)]
+    #[serde(default, alias = "heavy-slots")]
     pub heavy_slots: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "jobserver-fraction",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub jobserver_fraction: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "jobserver-tokens",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub jobserver_tokens: Option<usize>,
     #[serde(default = "default_background_qos")]
     pub qos: QosTier,
@@ -323,6 +339,7 @@ fn default_background_qos() -> QosTier {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetSection {
+    #[serde(alias = "interactive-pcore-reserve")]
     pub interactive_pcore_reserve: usize,
     pub normal: StateBudget,
     pub elevated: StateBudget,
@@ -365,8 +382,9 @@ impl Default for BudgetSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StarvationSection {
-    #[serde(with = "humantime_serde")]
+    #[serde(alias = "max-wait", with = "humantime_serde")]
     pub max_wait: Duration,
+    #[serde(alias = "trickle-slots")]
     pub trickle_slots: usize,
     pub states: Vec<PressureState>,
 }
@@ -385,7 +403,7 @@ impl Default for StarvationSection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_schema_version")]
+    #[serde(default = "default_schema_version", alias = "schema-version")]
     pub schema_version: u32,
     pub sampling: SamplingSection,
     pub memory: MemorySection,
@@ -410,38 +428,40 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load and validate a YAML configuration file.
+    /// Load and validate YAML configuration via `cli-plugin-config`.
     ///
     /// - If `path` is `Some(p)`, the file must exist and be valid YAML.
     /// - If `path` is `None`, loads `$XDG_CONFIG_HOME/resource-gate/config.yaml` (or
-    ///   `~/.config/resource-gate/config.yaml`) if present, otherwise returns `Config::default()`.
+    ///   `~/.config/resource-gate/config.yaml`) if present, otherwise uses defaults.
+    /// - Applies `RESOURCE_GATE__*` environment variable overrides on top of file values.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
-        match path {
-            Some(p) => {
-                let raw = fs::read_to_string(p)?;
-                Self::from_yaml_str(&raw)
-            }
-            None => {
-                let default_path = default_config_path();
-                if default_path.exists() {
-                    let raw = fs::read_to_string(&default_path)?;
-                    Self::from_yaml_str(&raw)
-                } else {
-                    Ok(Self::default())
-                }
-            }
-        }
+        let loaded: Loaded<Self> = cli_plugin_config::load_xdg(APP_NAME, "{}", path, None, &[])?;
+        loaded.value.validate()?;
+        Ok(loaded.value)
+    }
+
+    /// Pure layered configuration loader for deterministic testing without host filesystem
+    /// or `std::env` access.
+    pub fn load_from(
+        user_yaml: Option<NamedYaml<'_>>,
+        env_vars: &BTreeMap<String, String>,
+    ) -> Result<Self, ConfigError> {
+        let mut spec = LoadSpec::new(APP_NAME, "{}", env_vars, &[]);
+        spec.user_yaml = user_yaml;
+        let loaded: Loaded<Self> = cli_plugin_config::load_from(&spec)?;
+        loaded.value.validate()?;
+        Ok(loaded.value)
     }
 
     /// Parse and validate YAML (including valid JSON, which is a YAML 1.2 subset).
     pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = if raw.trim().is_empty() {
-            Self::default()
-        } else {
-            serde_yaml_ng::from_str(raw)?
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        Self::load_from(
+            Some(NamedYaml {
+                label: "inline",
+                yaml: raw,
+            }),
+            &BTreeMap::new(),
+        )
     }
 
     /// Serialize this configuration to YAML.
@@ -795,5 +815,70 @@ budget:
         // Empty YAML document also yields Config::default().
         let empty = Config::from_yaml_str("{}\n").expect("empty mapping should use defaults");
         assert_eq!(empty, default_cfg);
+    }
+
+    #[test]
+    fn env_overrides_apply_on_top_of_yaml_and_preserve_humantime_bands() {
+        let yaml = include_str!("../tests/fixtures/config/env-override-base.yaml");
+        let env = BTreeMap::from([
+            (
+                "RESOURCE_GATE__SAMPLING__TICK".to_string(),
+                "3s".to_string(),
+            ),
+            (
+                "RESOURCE_GATE__SAMPLING__RATE_WINDOW".to_string(),
+                "20s".to_string(),
+            ),
+            (
+                "RESOURCE_GATE__BUDGET__INTERACTIVE_PCORE_RESERVE".to_string(),
+                "4".to_string(),
+            ),
+            (
+                "RESOURCE_GATE__STARVATION__MAX_WAIT".to_string(),
+                "15m".to_string(),
+            ),
+            (
+                "RESOURCE_GATE__THERMAL__FAIR".to_string(),
+                "pressured".to_string(),
+            ),
+        ]);
+
+        let cfg = Config::load_from(
+            Some(NamedYaml {
+                label: "user: test.yaml",
+                yaml,
+            }),
+            &env,
+        )
+        .expect("layered YAML + RESOURCE_GATE__* env should load");
+
+        assert_eq!(cfg.sampling.tick, Duration::from_secs(3));
+        assert_eq!(cfg.sampling.rate_window, Duration::from_secs(20));
+        assert_eq!(cfg.sampling.warmup, Duration::from_secs(5));
+        assert_eq!(cfg.memory.swapin_mib_per_s.elevated.enter, 6.0);
+        assert_eq!(cfg.memory.swapin_mib_per_s.elevated.exit, 2.0);
+        assert_eq!(
+            cfg.hysteresis.escalate_after.elevated,
+            Duration::from_secs(4)
+        );
+        assert_eq!(cfg.budget.interactive_pcore_reserve, 4);
+        assert_eq!(cfg.starvation.max_wait, Duration::from_secs(15 * 60));
+        assert_eq!(cfg.thermal.fair, PressureState::Pressured);
+    }
+
+    #[test]
+    fn rejects_duplicate_yaml_keys_and_multi_document_streams() {
+        let dup = include_str!("../tests/fixtures/config/duplicate-keys.yaml");
+        assert!(Config::from_yaml_str(dup).is_err());
+
+        let multi = include_str!("../tests/fixtures/config/multi-document.yaml");
+        assert!(Config::from_yaml_str(multi).is_err());
+    }
+
+    #[test]
+    fn default_config_path_uses_posix_xdg() {
+        let path = default_config_path().expect("XDG config path should resolve");
+        assert!(path.ends_with("resource-gate/config.yaml"));
+        assert!(!path.to_string_lossy().contains("Application Support"));
     }
 }

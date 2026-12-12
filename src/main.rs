@@ -44,6 +44,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
+    /// Print the effective YAML configuration to stdout.
+    Show,
+
     /// Print the default YAML configuration to stdout.
     PrintDefault,
 
@@ -290,6 +293,18 @@ fn main() -> ExitCode {
             }
         },
         Commands::Config { action } => match action {
+            ConfigCommands::Show => {
+                match Config::load(cli.config.as_deref()).and_then(|cfg| cfg.to_yaml_string()) {
+                    Ok(yaml) => {
+                        print!("{yaml}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("resource-gate config error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
             ConfigCommands::PrintDefault => match Config::default().to_yaml_string() {
                 Ok(yaml) => {
                     print!("{yaml}");
