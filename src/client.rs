@@ -263,16 +263,30 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
         DaemonStatusRead::Online(s) => {
             let comp_gib = s.telemetry.compressor_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             let swap_gib = s.telemetry.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let age_secs = s.telemetry.timestamp_ms.saturating_sub(s.pressure.since_ms) / 1000;
+            let age_str = format_duration_short(age_secs);
+            let avail_str = match s.pressure.signals.available_memory_pct {
+                Some(pct) => format!("{pct:.0}%"),
+                None => "n/a".to_string(),
+            };
+            let headroom_str = match s.pressure.signals.swap_headroom_gib {
+                Some(h) => format!("{h:.1} GiB"),
+                None => "n/a".to_string(),
+            };
             let mut out = format!(
-                "resource-gate: online (pid {})\n  heavy slots: {}/{} active, {} queued\n  jobserver:   {}/{} in use (target {})\n  memory:      {} (compressor {:.2} GiB, swap {:.2} GiB)\n  thermal:     {} (qos {}, load1m {:.2})",
+                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, load1m {:.2})",
                 s.daemon_pid,
+                s.pressure.state,
+                s.telemetry.raw_pressure_level,
+                s.telemetry.memory_pressure,
+                s.pressure.signals.swapin_mib_per_s,
+                s.pressure.signals.swapout_mib_per_s,
                 s.heavy_slots.active,
                 s.heavy_slots.limit,
                 s.heavy_slots.queued,
                 s.jobserver.in_use,
                 s.jobserver.pool_size,
                 s.jobserver.target,
-                s.telemetry.memory_pressure,
                 comp_gib,
                 swap_gib,
                 s.telemetry.thermal_state,
@@ -281,8 +295,24 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
             );
             if let Some(ref reason) = s.admission_blocked_reason {
                 out.push_str(&format!("\n  admission:   held ({reason})"));
+            } else if let Some(ref exit) = s.pressure.signals.exit_condition {
+                out.push_str(&format!("\n  exit:        {exit}"));
             }
             Ok(out)
         }
+    }
+}
+
+fn format_duration_short(total_secs: u64) -> String {
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    } else {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        format!("{hours}h {mins}m")
     }
 }

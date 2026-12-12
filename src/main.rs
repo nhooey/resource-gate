@@ -3,7 +3,7 @@ use resource_gate::client::{
     RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
 };
 use resource_gate::core::PolicyConfig;
-use resource_gate::daemon::{DaemonConfig, run_daemon_foreground};
+use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use resource_gate::paths::GatePaths;
 use resource_gate::telemetry::NativeTelemetry;
 use std::path::PathBuf;
@@ -106,8 +106,9 @@ fn main() -> ExitCode {
                 tick_interval: Duration::from_millis(tick_ms.max(100)),
                 leak_grace: Duration::from_secs(3),
             };
-            let telemetry = Arc::new(NativeTelemetry::new(None));
-            match run_daemon_foreground(config, telemetry) {
+            match run_daemon_foreground_with_factory(config, |on_pressure_change| {
+                Arc::new(NativeTelemetry::new(Some(on_pressure_change)))
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("resource-gate daemon error: {err}");
