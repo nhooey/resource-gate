@@ -1,10 +1,10 @@
 use crate::core::{
-    HardwareTopology, Holder, MemoryPressure, QosTier, QueuedRequest, TelemetrySnapshot,
-    ThermalState,
+    HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, QosTier,
+    QueuedRequest, TelemetrySnapshot, ThermalState,
 };
 use serde::{Deserialize, Serialize};
 
-pub const STATUS_SCHEMA_VERSION: u32 = 1;
+pub const STATUS_SCHEMA_VERSION: u32 = 2;
 
 /// Line-delimited JSON requests sent from CLI clients to the daemon over the Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +74,15 @@ pub struct JobserverStatus {
     pub cap_override: Option<usize>,
 }
 
+/// EWMA hysteresis controller state and signals embedded in `status.json` v2.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PressureStatus {
+    pub state: PressureState,
+    pub since_ms: u64,
+    pub reasons: Vec<String>,
+    pub signals: PressureSignals,
+}
+
 /// Atomic JSON status snapshot written by `resource-gate daemon` and consumed by
 /// `agentree-statusline` and `resource-gate status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +95,7 @@ pub struct StatusSnapshot {
     pub jobserver_fifo_path: String,
     pub heavy_slots: HeavySlotsStatus,
     pub jobserver: JobserverStatus,
+    pub pressure: PressureStatus,
     pub telemetry: TelemetrySnapshot,
     pub topology: HardwareTopology,
     pub recommended_qos: QosTier,

@@ -2,7 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
 
-/// macOS unified-memory pressure level (from `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
+const MIB: f64 = 1024.0 * 1024.0;
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn default_page_size() -> u64 {
+    16_384
+}
+
+/// macOS unified-memory pressure level (from `kern.memorystatus_vm_pressure_level` / GCD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressure {
@@ -16,6 +23,39 @@ impl fmt::Display for MemoryPressure {
         match self {
             Self::Normal => write!(f, "normal"),
             Self::Warning => write!(f, "warning"),
+            Self::Critical => write!(f, "critical"),
+        }
+    }
+}
+
+/// Four-state hysteresis controller pressure state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureState {
+    Normal,
+    Elevated,
+    Pressured,
+    Critical,
+}
+
+impl PressureState {
+    /// Relax exactly one step toward `Normal`.
+    pub const fn relax_one_step(self) -> Self {
+        match self {
+            Self::Critical => Self::Pressured,
+            Self::Pressured => Self::Elevated,
+            Self::Elevated => Self::Normal,
+            Self::Normal => Self::Normal,
+        }
+    }
+}
+
+impl fmt::Display for PressureState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Normal => write!(f, "normal"),
+            Self::Elevated => write!(f, "elevated"),
+            Self::Pressured => write!(f, "pressured"),
             Self::Critical => write!(f, "critical"),
         }
     }
@@ -84,10 +124,79 @@ pub struct TelemetrySnapshot {
     pub compressor_bytes: u64,
     pub internal_bytes: u64,
     pub purgeable_bytes: u64,
-    pub pageouts: u64,
     pub swap_used_bytes: u64,
     pub swap_total_bytes: u64,
     pub load_avg_1m: f64,
+    #[serde(default = "default_page_size")]
+    pub page_size_bytes: u64,
+    #[serde(default)]
+    pub raw_pressure_level: u64,
+    #[serde(default)]
+    pub memorystatus_level: Option<u64>,
+    #[serde(default)]
+    pub decompressions: u64,
+    #[serde(default)]
+    pub compressions: u64,
+    #[serde(default)]
+    pub swapins: u64,
+    #[serde(default)]
+    pub swapouts: u64,
+    #[serde(default)]
+    pub pageins: u64,
+    #[serde(default)]
+    pub total_uncompressed_pages_in_compressor: u64,
+    #[serde(default)]
+    pub wire_count: u64,
+    #[serde(default)]
+    pub active_count: u64,
+    #[serde(default)]
+    pub inactive_count: u64,
+    #[serde(default)]
+    pub free_count: u64,
+    #[serde(default)]
+    pub speculative_count: u64,
+    #[serde(default)]
+    pub swapfile_cnt: u64,
+    #[serde(default)]
+    pub swapfile_limit: u64,
+    #[serde(default)]
+    pub swapfile_size_max: u64,
+    #[serde(default)]
+    pub vm_volume_free_bytes: u64,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            timestamp_ms: 0,
+            memory_pressure: MemoryPressure::Normal,
+            thermal_state: ThermalState::Nominal,
+            compressor_bytes: 0,
+            internal_bytes: 0,
+            purgeable_bytes: 0,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            load_avg_1m: 0.0,
+            page_size_bytes: default_page_size(),
+            raw_pressure_level: 1,
+            memorystatus_level: None,
+            decompressions: 0,
+            compressions: 0,
+            swapins: 0,
+            swapouts: 0,
+            pageins: 0,
+            total_uncompressed_pages_in_compressor: 0,
+            wire_count: 0,
+            active_count: 0,
+            inactive_count: 0,
+            free_count: 0,
+            speculative_count: 0,
+            swapfile_cnt: 0,
+            swapfile_limit: 0,
+            swapfile_size_max: 0,
+            vm_volume_free_bytes: 0,
+        }
+    }
 }
 
 impl TelemetrySnapshot {
@@ -98,30 +207,941 @@ impl TelemetrySnapshot {
             self.compressor_bytes as f64 / total_memory_bytes as f64
         }
     }
+
+    /// Available (uncompressed) memory percentage: prefers `kern.memorystatus_level`,
+    /// falling back to `(active + inactive + free + speculative) * page_size / total_memory`.
+    pub fn available_memory_pct(&self, total_memory_bytes: u64) -> Option<f64> {
+        if let Some(level) = self.memorystatus_level {
+            return Some((level as f64).clamp(0.0, 100.0));
+        }
+        let avail_pages = self
+            .active_count
+            .saturating_add(self.inactive_count)
+            .saturating_add(self.free_count)
+            .saturating_add(self.speculative_count);
+        if total_memory_bytes == 0 || avail_pages == 0 {
+            return None;
+        }
+        let page_size = self.page_size_bytes.max(4096);
+        let avail_bytes = avail_pages.saturating_mul(page_size) as f64;
+        Some(((avail_bytes / total_memory_bytes as f64) * 100.0).clamp(0.0, 100.0))
+    }
+
+    /// Swap headroom: `allocated - used + min(vm_volume_free, files_left * max_file_size)`.
+    /// Returns `None` when swapper limits and VM volume free space are both unavailable.
+    pub fn swap_headroom_bytes(&self) -> Option<u64> {
+        if self.swapfile_limit == 0 && self.vm_volume_free_bytes == 0 && self.swap_total_bytes == 0
+        {
+            return None;
+        }
+        let avail_in_existing = self.swap_total_bytes.saturating_sub(self.swap_used_bytes);
+        let files_left = self.swapfile_limit.saturating_sub(self.swapfile_cnt);
+        let expandable = self
+            .vm_volume_free_bytes
+            .min(files_left.saturating_mul(self.swapfile_size_max));
+        Some(avail_in_existing.saturating_add(expandable))
+    }
+
+    pub fn swap_headroom_gib(&self) -> Option<f64> {
+        self.swap_headroom_bytes().map(|b| b as f64 / GIB)
+    }
 }
 
-/// Static policy thresholds configured on daemon startup.
+/// Schmitt-trigger hysteresis band for a single threshold level.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Band {
+    pub enter: f64,
+    pub exit: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwapinBands {
+    pub elevated: Band,
+    pub pressured: Band,
+    pub critical: Band,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwapoutBands {
+    pub elevated: Band,
+    pub pressured: Band,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SwapHeadroomBands {
+    pub pressured: Band,
+    pub critical: Band,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DecompressBands {
+    pub elevated: Option<Band>,
+    pub pressured: Option<Band>,
+    pub critical: Option<Band>,
+}
+
+/// Opt-in legacy static thresholds (disabled by default).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LegacyStaticThresholds {
+    pub elevated: f64,
+    pub pressured: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegacyStaticConfig {
+    pub compressor_ratio: Option<LegacyStaticThresholds>,
+    pub swap_used_gib: Option<LegacyStaticThresholds>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SamplingConfig {
+    pub rate_window_ms: u64,
+    pub warmup_ms: u64,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            rate_window_ms: 15_000,
+            warmup_ms: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MemoryPolicyConfig {
+    pub kernel_warning_state: PressureState,
+    pub kernel_critical_state: PressureState,
+    pub swapin_mib_per_s: SwapinBands,
+    pub swapout_mib_per_s: SwapoutBands,
+    pub swap_headroom_gib: SwapHeadroomBands,
+    pub decompress_mib_per_s: Option<DecompressBands>,
+    pub legacy_static: LegacyStaticConfig,
+}
+
+impl Default for MemoryPolicyConfig {
+    fn default() -> Self {
+        Self {
+            kernel_warning_state: PressureState::Elevated,
+            kernel_critical_state: PressureState::Critical,
+            swapin_mib_per_s: SwapinBands {
+                elevated: Band {
+                    enter: 4.0,
+                    exit: 1.0,
+                },
+                pressured: Band {
+                    enter: 32.0,
+                    exit: 8.0,
+                },
+                critical: Band {
+                    enter: 128.0,
+                    exit: 32.0,
+                },
+            },
+            swapout_mib_per_s: SwapoutBands {
+                elevated: Band {
+                    enter: 16.0,
+                    exit: 4.0,
+                },
+                pressured: Band {
+                    enter: 96.0,
+                    exit: 24.0,
+                },
+            },
+            swap_headroom_gib: SwapHeadroomBands {
+                pressured: Band {
+                    enter: 16.0,
+                    exit: 24.0,
+                },
+                critical: Band {
+                    enter: 6.0,
+                    exit: 10.0,
+                },
+            },
+            decompress_mib_per_s: None,
+            legacy_static: LegacyStaticConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalPolicyConfig {
+    pub fair: PressureState,
+    pub serious: PressureState,
+    pub critical: PressureState,
+}
+
+impl Default for ThermalPolicyConfig {
+    fn default() -> Self {
+        Self {
+            fair: PressureState::Elevated,
+            serious: PressureState::Pressured,
+            critical: PressureState::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HysteresisDurations {
+    pub elevated_ms: u64,
+    pub pressured_ms: u64,
+    pub critical_ms: u64,
+}
+
+impl HysteresisDurations {
+    pub const fn for_state(&self, state: PressureState) -> u64 {
+        match state {
+            PressureState::Normal => 0,
+            PressureState::Elevated => self.elevated_ms,
+            PressureState::Pressured => self.pressured_ms,
+            PressureState::Critical => self.critical_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HysteresisConfig {
+    pub escalate_after: HysteresisDurations,
+    pub relax_after: HysteresisDurations,
+}
+
+impl Default for HysteresisConfig {
+    fn default() -> Self {
+        Self {
+            escalate_after: HysteresisDurations {
+                elevated_ms: 3_000,
+                pressured_ms: 5_000,
+                critical_ms: 0,
+            },
+            relax_after: HysteresisDurations {
+                elevated_ms: 30_000,
+                pressured_ms: 60_000,
+                critical_ms: 30_000,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarvationConfig {
+    pub max_wait_ms: u64,
+    pub trickle_slots: usize,
+    pub allow_in_pressured: bool,
+}
+
+impl Default for StarvationConfig {
+    fn default() -> Self {
+        Self {
+            max_wait_ms: 10 * 60 * 1_000,
+            trickle_slots: 1,
+            allow_in_pressured: true,
+        }
+    }
+}
+
+/// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub default_heavy_slots: usize,
     pub interactive_pcore_reserve: usize,
-    pub compressor_warn_ratio: f64,
-    pub compressor_critical_ratio: f64,
-    pub swap_warn_bytes: u64,
-    pub swap_critical_bytes: u64,
+    pub sampling: SamplingConfig,
+    pub memory: MemoryPolicyConfig,
+    pub thermal: ThermalPolicyConfig,
+    pub hysteresis: HysteresisConfig,
+    pub starvation: StarvationConfig,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        const GIB: u64 = 1024 * 1024 * 1024;
         Self {
             default_heavy_slots: 2,
             interactive_pcore_reserve: 2,
-            compressor_warn_ratio: 0.25,
-            compressor_critical_ratio: 0.40,
-            swap_warn_bytes: 4 * GIB,
-            swap_critical_bytes: 8 * GIB,
+            sampling: SamplingConfig::default(),
+            memory: MemoryPolicyConfig::default(),
+            thermal: ThermalPolicyConfig::default(),
+            hysteresis: HysteresisConfig::default(),
+            starvation: StarvationConfig::default(),
         }
+    }
+}
+
+/// Previous monotonic counter readings for computing page-delta rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterSnapshot {
+    pub timestamp_ms: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+    pub decompressions: u64,
+    pub compressions: u64,
+    pub pageins: u64,
+}
+
+impl CounterSnapshot {
+    fn from_telemetry(snap: &TelemetrySnapshot) -> Self {
+        Self {
+            timestamp_ms: snap.timestamp_ms,
+            swapins: snap.swapins,
+            swapouts: snap.swapouts,
+            decompressions: snap.decompressions,
+            compressions: snap.compressions,
+            pageins: snap.pageins,
+        }
+    }
+}
+
+/// Exponentially weighted moving averages of VM paging rates (in MiB/s).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateEwma {
+    pub swapin_mib_per_s: f64,
+    pub swapout_mib_per_s: f64,
+    pub decompress_mib_per_s: f64,
+    pub compress_mib_per_s: f64,
+    pub pagein_mib_per_s: f64,
+    pub seeded: bool,
+}
+
+impl RateEwma {
+    fn update_rate(
+        prev_ewma: f64,
+        prev_count: u64,
+        curr_count: u64,
+        page_size: u64,
+        dt_s: f64,
+        alpha: f64,
+        seeded: bool,
+    ) -> f64 {
+        if curr_count < prev_count {
+            // Counter regression (e.g. wrap or reboot): yield 0 and reseed.
+            return 0.0;
+        }
+        let delta_pages = curr_count - prev_count;
+        let inst_mib_per_s = (delta_pages as f64 * page_size as f64) / MIB / dt_s;
+        if !seeded {
+            inst_mib_per_s
+        } else {
+            prev_ewma + alpha * (inst_mib_per_s - prev_ewma)
+        }
+    }
+
+    pub fn update(
+        &self,
+        prev: &CounterSnapshot,
+        snap: &TelemetrySnapshot,
+        rate_window_ms: u64,
+    ) -> Self {
+        let dt_ms = snap.timestamp_ms.saturating_sub(prev.timestamp_ms);
+        if dt_ms == 0 {
+            return *self;
+        }
+        let dt_s = dt_ms as f64 / 1000.0;
+        let tau_s = rate_window_ms as f64 / 1000.0;
+        let alpha = if tau_s <= 0.0 {
+            1.0
+        } else {
+            1.0 - (-dt_s / tau_s).exp()
+        };
+        let page_size = snap.page_size_bytes.max(4096);
+
+        Self {
+            swapin_mib_per_s: Self::update_rate(
+                self.swapin_mib_per_s,
+                prev.swapins,
+                snap.swapins,
+                page_size,
+                dt_s,
+                alpha,
+                self.seeded,
+            ),
+            swapout_mib_per_s: Self::update_rate(
+                self.swapout_mib_per_s,
+                prev.swapouts,
+                snap.swapouts,
+                page_size,
+                dt_s,
+                alpha,
+                self.seeded,
+            ),
+            decompress_mib_per_s: Self::update_rate(
+                self.decompress_mib_per_s,
+                prev.decompressions,
+                snap.decompressions,
+                page_size,
+                dt_s,
+                alpha,
+                self.seeded,
+            ),
+            compress_mib_per_s: Self::update_rate(
+                self.compress_mib_per_s,
+                prev.compressions,
+                snap.compressions,
+                page_size,
+                dt_s,
+                alpha,
+                self.seeded,
+            ),
+            pagein_mib_per_s: Self::update_rate(
+                self.pagein_mib_per_s,
+                prev.pageins,
+                snap.pageins,
+                page_size,
+                dt_s,
+                alpha,
+                self.seeded,
+            ),
+            seeded: true,
+        }
+    }
+}
+
+/// Per-signal latched Schmitt-trigger levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalLevels {
+    pub kernel: PressureState,
+    pub thermal: PressureState,
+    pub swapin: PressureState,
+    pub swapout: PressureState,
+    pub swap_headroom: PressureState,
+    pub decompress: PressureState,
+    pub legacy_static: PressureState,
+}
+
+impl Default for SignalLevels {
+    fn default() -> Self {
+        Self {
+            kernel: PressureState::Normal,
+            thermal: PressureState::Normal,
+            swapin: PressureState::Normal,
+            swapout: PressureState::Normal,
+            swap_headroom: PressureState::Normal,
+            decompress: PressureState::Normal,
+            legacy_static: PressureState::Normal,
+        }
+    }
+}
+
+impl SignalLevels {
+    pub fn raw_max(&self) -> PressureState {
+        self.kernel
+            .max(self.thermal)
+            .max(self.swapin)
+            .max(self.swapout)
+            .max(self.swap_headroom)
+            .max(self.decompress)
+            .max(self.legacy_static)
+    }
+}
+
+/// Structured telemetry signals exposed in `status.json` v2 under `pressure.signals`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PressureSignals {
+    pub raw_state: PressureState,
+    pub swapin_mib_per_s: f64,
+    pub swapout_mib_per_s: f64,
+    pub decompress_mib_per_s: f64,
+    pub swap_headroom_gib: Option<f64>,
+    pub available_memory_pct: Option<f64>,
+    pub warmed_up: bool,
+    pub exit_condition: Option<String>,
+}
+
+/// Pending dwell timer state for escalation or relaxation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum PendingTransition {
+    None,
+    Escalate {
+        target: PressureState,
+        since_ms: u64,
+    },
+    Relax {
+        since_ms: u64,
+    },
+}
+
+/// Stateful EWMA + hysteresis pressure controller.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControllerState {
+    pub state: PressureState,
+    pub since_ms: u64,
+    pub started_at_ms: u64,
+    pub last_sample_ms: u64,
+    pub raw_since_ms: Option<u64>,
+    pub signal_levels: SignalLevels,
+    pub ewma: RateEwma,
+    pub last_counters: Option<CounterSnapshot>,
+    pub last_load_avg_1m: f64,
+    pub last_headroom_gib: Option<f64>,
+    pub last_available_pct: Option<f64>,
+    pending: PendingTransition,
+}
+
+impl ControllerState {
+    /// Initialize controller state from the first telemetry snapshot.
+    pub fn new(snap: &TelemetrySnapshot, topology: &HardwareTopology, cfg: &PolicyConfig) -> Self {
+        let mut init = Self {
+            state: PressureState::Normal,
+            since_ms: snap.timestamp_ms,
+            started_at_ms: snap.timestamp_ms,
+            last_sample_ms: snap.timestamp_ms,
+            raw_since_ms: None,
+            signal_levels: SignalLevels::default(),
+            ewma: RateEwma::default(),
+            last_counters: None,
+            last_load_avg_1m: snap.load_avg_1m,
+            last_headroom_gib: snap.swap_headroom_gib(),
+            last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
+            pending: PendingTransition::None,
+        };
+        init = step(&init, snap, topology, cfg);
+        init
+    }
+
+    pub fn warmup_remaining_ms(&self, cfg: &PolicyConfig) -> u64 {
+        let elapsed = self.last_sample_ms.saturating_sub(self.started_at_ms);
+        cfg.sampling.warmup_ms.saturating_sub(elapsed)
+    }
+
+    pub fn is_warmed_up(&self, cfg: &PolicyConfig) -> bool {
+        self.warmup_remaining_ms(cfg) == 0
+    }
+
+    /// Human-readable active reasons contributing to the current or raw pressure state.
+    pub fn reasons(&self, cfg: &PolicyConfig) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.signal_levels.kernel > PressureState::Normal {
+            let label = match self.signal_levels.kernel {
+                PressureState::Critical => "critical",
+                _ => "warning",
+            };
+            out.push(format!("kernel memory pressure {label}"));
+        }
+        if self.signal_levels.swapin > PressureState::Normal {
+            let thresh = match self.signal_levels.swapin {
+                PressureState::Critical => cfg.memory.swapin_mib_per_s.critical.enter,
+                PressureState::Pressured => cfg.memory.swapin_mib_per_s.pressured.enter,
+                _ => cfg.memory.swapin_mib_per_s.elevated.enter,
+            };
+            out.push(format!(
+                "swap-in {:.1} MiB/s >= {:.0}",
+                self.ewma.swapin_mib_per_s, thresh
+            ));
+        }
+        if self.signal_levels.swapout > PressureState::Normal {
+            let thresh = match self.signal_levels.swapout {
+                PressureState::Pressured | PressureState::Critical => {
+                    cfg.memory.swapout_mib_per_s.pressured.enter
+                }
+                _ => cfg.memory.swapout_mib_per_s.elevated.enter,
+            };
+            out.push(format!(
+                "swap-out {:.1} MiB/s >= {:.0}",
+                self.ewma.swapout_mib_per_s, thresh
+            ));
+        }
+        if self.signal_levels.swap_headroom > PressureState::Normal {
+            if let Some(h) = self.last_headroom_gib {
+                let thresh = match self.signal_levels.swap_headroom {
+                    PressureState::Critical => cfg.memory.swap_headroom_gib.critical.enter,
+                    _ => cfg.memory.swap_headroom_gib.pressured.enter,
+                };
+                out.push(format!("swap headroom {h:.1} GiB < {thresh:.0}"));
+            }
+        }
+        if self.signal_levels.thermal > PressureState::Normal {
+            out.push(format!("thermal state {}", self.signal_levels.thermal));
+        }
+        if self.signal_levels.decompress > PressureState::Normal {
+            out.push(format!(
+                "decompress {:.1} MiB/s",
+                self.ewma.decompress_mib_per_s
+            ));
+        }
+        if self.signal_levels.legacy_static > PressureState::Normal {
+            out.push("legacy static threshold".to_string());
+        }
+        out
+    }
+
+    /// Human-readable condition explaining what must happen for the controller to relax one step.
+    pub fn exit_condition(&self, cfg: &PolicyConfig) -> Option<String> {
+        if self.state == PressureState::Normal {
+            return None;
+        }
+        let relax_secs = cfg.hysteresis.relax_after.for_state(self.state) / 1000;
+        let next_state = self.state.relax_one_step();
+
+        if self.signal_levels.swapin >= self.state {
+            let exit = match self.state {
+                PressureState::Critical => cfg.memory.swapin_mib_per_s.critical.exit,
+                PressureState::Pressured => cfg.memory.swapin_mib_per_s.pressured.exit,
+                PressureState::Elevated => cfg.memory.swapin_mib_per_s.elevated.exit,
+                PressureState::Normal => 0.0,
+            };
+            return Some(format!(
+                "relaxes to {next_state} after swap-in < {exit:.0} MiB/s for {relax_secs}s"
+            ));
+        }
+        if self.signal_levels.swapout >= self.state {
+            let exit = match self.state {
+                PressureState::Pressured | PressureState::Critical => {
+                    cfg.memory.swapout_mib_per_s.pressured.exit
+                }
+                _ => cfg.memory.swapout_mib_per_s.elevated.exit,
+            };
+            return Some(format!(
+                "relaxes to {next_state} after swap-out < {exit:.0} MiB/s for {relax_secs}s"
+            ));
+        }
+        if self.signal_levels.swap_headroom >= self.state {
+            let exit = match self.state {
+                PressureState::Critical => cfg.memory.swap_headroom_gib.critical.exit,
+                _ => cfg.memory.swap_headroom_gib.pressured.exit,
+            };
+            return Some(format!(
+                "relaxes to {next_state} after headroom >= {exit:.0} GiB for {relax_secs}s"
+            ));
+        }
+        Some(format!(
+            "relaxes to {next_state} after pressure clears for {relax_secs}s"
+        ))
+    }
+
+    pub fn signals(&self, cfg: &PolicyConfig) -> PressureSignals {
+        PressureSignals {
+            raw_state: self.signal_levels.raw_max(),
+            swapin_mib_per_s: self.ewma.swapin_mib_per_s,
+            swapout_mib_per_s: self.ewma.swapout_mib_per_s,
+            decompress_mib_per_s: self.ewma.decompress_mib_per_s,
+            swap_headroom_gib: self.last_headroom_gib,
+            available_memory_pct: self.last_available_pct,
+            warmed_up: self.is_warmed_up(cfg),
+            exit_condition: self.exit_condition(cfg),
+        }
+    }
+}
+
+fn eval_upper_three_band(prev: PressureState, value: f64, bands: &SwapinBands) -> PressureState {
+    // Check enter thresholds from highest to lowest.
+    let entered = if value >= bands.critical.enter {
+        PressureState::Critical
+    } else if value >= bands.pressured.enter {
+        PressureState::Pressured
+    } else if value >= bands.elevated.enter {
+        PressureState::Elevated
+    } else {
+        PressureState::Normal
+    };
+
+    // Check retained level via exit thresholds.
+    let retained = match prev {
+        PressureState::Critical => {
+            if value >= bands.critical.exit {
+                PressureState::Critical
+            } else if value >= bands.pressured.exit {
+                PressureState::Pressured
+            } else if value >= bands.elevated.exit {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Pressured => {
+            if value >= bands.pressured.exit {
+                PressureState::Pressured
+            } else if value >= bands.elevated.exit {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Elevated => {
+            if value >= bands.elevated.exit {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Normal => PressureState::Normal,
+    };
+
+    entered.max(retained)
+}
+
+fn eval_upper_two_band(prev: PressureState, value: f64, bands: &SwapoutBands) -> PressureState {
+    let entered = if value >= bands.pressured.enter {
+        PressureState::Pressured
+    } else if value >= bands.elevated.enter {
+        PressureState::Elevated
+    } else {
+        PressureState::Normal
+    };
+
+    let retained = match prev {
+        PressureState::Critical | PressureState::Pressured => {
+            if value >= bands.pressured.exit {
+                PressureState::Pressured
+            } else if value >= bands.elevated.exit {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Elevated => {
+            if value >= bands.elevated.exit {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Normal => PressureState::Normal,
+    };
+
+    entered.max(retained)
+}
+
+fn eval_headroom_band(
+    prev: PressureState,
+    headroom_gib: Option<f64>,
+    bands: &SwapHeadroomBands,
+) -> PressureState {
+    let Some(h) = headroom_gib else {
+        return PressureState::Normal;
+    };
+
+    let entered = if h < bands.critical.enter {
+        PressureState::Critical
+    } else if h < bands.pressured.enter {
+        PressureState::Pressured
+    } else {
+        PressureState::Normal
+    };
+
+    let retained = match prev {
+        PressureState::Critical => {
+            if h < bands.critical.exit {
+                PressureState::Critical
+            } else if h < bands.pressured.exit {
+                PressureState::Pressured
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Pressured => {
+            if h < bands.pressured.exit {
+                PressureState::Pressured
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Elevated | PressureState::Normal => PressureState::Normal,
+    };
+
+    entered.max(retained)
+}
+
+fn eval_decompress_band(
+    prev: PressureState,
+    value: f64,
+    bands: Option<&DecompressBands>,
+) -> PressureState {
+    let Some(b) = bands else {
+        return PressureState::Normal;
+    };
+    let entered = if b.critical.is_some_and(|c| value >= c.enter) {
+        PressureState::Critical
+    } else if b.pressured.is_some_and(|p| value >= p.enter) {
+        PressureState::Pressured
+    } else if b.elevated.is_some_and(|e| value >= e.enter) {
+        PressureState::Elevated
+    } else {
+        PressureState::Normal
+    };
+
+    let retained = match prev {
+        PressureState::Critical => {
+            if b.critical.is_some_and(|c| value >= c.exit) {
+                PressureState::Critical
+            } else if b.pressured.is_some_and(|p| value >= p.exit) {
+                PressureState::Pressured
+            } else if b.elevated.is_some_and(|e| value >= e.exit) {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Pressured => {
+            if b.pressured.is_some_and(|p| value >= p.exit) {
+                PressureState::Pressured
+            } else if b.elevated.is_some_and(|e| value >= e.exit) {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Elevated => {
+            if b.elevated.is_some_and(|e| value >= e.exit) {
+                PressureState::Elevated
+            } else {
+                PressureState::Normal
+            }
+        }
+        PressureState::Normal => PressureState::Normal,
+    };
+
+    entered.max(retained)
+}
+
+fn eval_legacy_static(
+    snap: &TelemetrySnapshot,
+    topology: &HardwareTopology,
+    legacy: &LegacyStaticConfig,
+) -> PressureState {
+    let mut level = PressureState::Normal;
+    if let Some(comp) = legacy.compressor_ratio {
+        let ratio = snap.compressor_ratio(topology.total_memory_bytes);
+        if ratio >= comp.pressured {
+            level = level.max(PressureState::Pressured);
+        } else if ratio >= comp.elevated {
+            level = level.max(PressureState::Elevated);
+        }
+    }
+    if let Some(swap) = legacy.swap_used_gib {
+        let swap_gib = snap.swap_used_bytes as f64 / GIB;
+        if swap_gib >= swap.pressured {
+            level = level.max(PressureState::Pressured);
+        } else if swap_gib >= swap.elevated {
+            level = level.max(PressureState::Elevated);
+        }
+    }
+    level
+}
+
+/// Pure controller step: updates EWMA rates, evaluates per-signal Schmitt triggers,
+/// and applies escalation/relaxation hysteresis dwell timers.
+pub fn step(
+    prev: &ControllerState,
+    snap: &TelemetrySnapshot,
+    topology: &HardwareTopology,
+    cfg: &PolicyConfig,
+) -> ControllerState {
+    let now = snap.timestamp_ms;
+    let ewma = match prev.last_counters {
+        Some(ref counters) => prev
+            .ewma
+            .update(counters, snap, cfg.sampling.rate_window_ms),
+        None => prev.ewma,
+    };
+
+    let kernel = match snap.memory_pressure {
+        MemoryPressure::Normal => PressureState::Normal,
+        MemoryPressure::Warning => cfg.memory.kernel_warning_state,
+        MemoryPressure::Critical => cfg.memory.kernel_critical_state,
+    };
+
+    let thermal = match snap.thermal_state {
+        ThermalState::Nominal => PressureState::Normal,
+        ThermalState::Fair => cfg.thermal.fair,
+        ThermalState::Serious => cfg.thermal.serious,
+        ThermalState::Critical => cfg.thermal.critical,
+    };
+
+    let swapin = eval_upper_three_band(
+        prev.signal_levels.swapin,
+        ewma.swapin_mib_per_s,
+        &cfg.memory.swapin_mib_per_s,
+    );
+    let swapout = eval_upper_two_band(
+        prev.signal_levels.swapout,
+        ewma.swapout_mib_per_s,
+        &cfg.memory.swapout_mib_per_s,
+    );
+    let headroom_gib = snap.swap_headroom_gib();
+    let swap_headroom = eval_headroom_band(
+        prev.signal_levels.swap_headroom,
+        headroom_gib,
+        &cfg.memory.swap_headroom_gib,
+    );
+    let decompress = eval_decompress_band(
+        prev.signal_levels.decompress,
+        ewma.decompress_mib_per_s,
+        cfg.memory.decompress_mib_per_s.as_ref(),
+    );
+    let legacy_static = eval_legacy_static(snap, topology, &cfg.memory.legacy_static);
+
+    let signal_levels = SignalLevels {
+        kernel,
+        thermal,
+        swapin,
+        swapout,
+        swap_headroom,
+        decompress,
+        legacy_static,
+    };
+    let raw = signal_levels.raw_max();
+
+    let (state, since_ms, pending, raw_since_ms) = if raw > prev.state {
+        let escalate_since = match prev.pending {
+            PendingTransition::Escalate { target, since_ms } if raw >= target => since_ms,
+            _ => now,
+        };
+        let required_ms = cfg.hysteresis.escalate_after.for_state(raw);
+        if now.saturating_sub(escalate_since) >= required_ms {
+            (raw, now, PendingTransition::None, None)
+        } else {
+            (
+                prev.state,
+                prev.since_ms,
+                PendingTransition::Escalate {
+                    target: raw,
+                    since_ms: escalate_since,
+                },
+                Some(escalate_since),
+            )
+        }
+    } else if raw < prev.state {
+        let relax_since = match prev.pending {
+            PendingTransition::Relax { since_ms } => since_ms,
+            _ => now,
+        };
+        let required_ms = cfg.hysteresis.relax_after.for_state(prev.state);
+        if now.saturating_sub(relax_since) >= required_ms {
+            let next_state = prev.state.relax_one_step();
+            if raw < next_state {
+                (
+                    next_state,
+                    now,
+                    PendingTransition::Relax { since_ms: now },
+                    Some(now),
+                )
+            } else {
+                (next_state, now, PendingTransition::None, None)
+            }
+        } else {
+            (
+                prev.state,
+                prev.since_ms,
+                PendingTransition::Relax {
+                    since_ms: relax_since,
+                },
+                Some(relax_since),
+            )
+        }
+    } else {
+        (prev.state, prev.since_ms, PendingTransition::None, None)
+    };
+
+    ControllerState {
+        state,
+        since_ms,
+        started_at_ms: prev.started_at_ms,
+        last_sample_ms: now,
+        raw_since_ms,
+        signal_levels,
+        ewma,
+        last_counters: Some(CounterSnapshot::from_telemetry(snap)),
+        last_load_avg_1m: snap.load_avg_1m,
+        last_headroom_gib: headroom_gib,
+        last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
+        pending,
     }
 }
 
@@ -136,28 +1156,36 @@ pub struct CapOverride {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdmissionBlockReason {
-    MemoryPressure { level: MemoryPressure },
-    CompressorPressure { ratio_pct: u8 },
-    SwapPressure { used_mib: u64 },
-    ThermalThrottling { state: ThermalState },
+    Warmup {
+        remaining_ms: u64,
+    },
+    PressureHold {
+        state: PressureState,
+        detail: String,
+    },
     SupervisorHold,
 }
 
 impl fmt::Display for AdmissionBlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MemoryPressure { level } => write!(f, "memory pressure {level}"),
-            Self::CompressorPressure { ratio_pct } => {
-                write!(f, "compressor usage {ratio_pct}% of RAM")
+            Self::Warmup { remaining_ms } => {
+                let secs = (*remaining_ms as f64 / 1000.0).ceil() as u64;
+                write!(f, "warming up rate telemetry ({secs}s remaining)")
             }
-            Self::SwapPressure { used_mib } => write!(f, "swap usage {used_mib} MiB"),
-            Self::ThermalThrottling { state } => write!(f, "thermal state {state}"),
+            Self::PressureHold { state, detail } => {
+                if detail.is_empty() {
+                    write!(f, "pressure state {state}")
+                } else {
+                    write!(f, "{detail}")
+                }
+            }
             Self::SupervisorHold => write!(f, "held by supervisor cap override (0 slots)"),
         }
     }
 }
 
-/// Pure resource budget derived from topology, telemetry, policy, and supervisor overrides.
+/// Pure resource budget derived from topology, controller state, policy, and supervisor overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceBudget {
     pub heavy_slot_limit: usize,
@@ -166,12 +1194,14 @@ pub struct ResourceBudget {
     pub admission_block_reason: Option<AdmissionBlockReason>,
 }
 
-/// Pure function computing the current resource budget from immutable inputs.
+/// Pure function computing the current resource budget from controller state and policy.
 pub fn compute_budget(
     topology: &HardwareTopology,
-    telemetry: &TelemetrySnapshot,
+    controller: &ControllerState,
     policy: &PolicyConfig,
     cap_override: &CapOverride,
+    active_holders: usize,
+    queue_head_wait_ms: Option<u64>,
 ) -> ResourceBudget {
     let base_pcores = if topology.perf_cores > 0 {
         topology.perf_cores
@@ -182,41 +1212,83 @@ pub fn compute_budget(
         .saturating_sub(policy.interactive_pcore_reserve)
         .max(1);
 
-    let comp_ratio = telemetry.compressor_ratio(topology.total_memory_bytes);
-    let comp_pct = (comp_ratio * 100.0).round().clamp(0.0, 100.0) as u8;
-    let swap_mib = telemetry.swap_used_bytes / (1024 * 1024);
+    let warmup_remaining = controller.warmup_remaining_ms(policy);
 
-    // Determine whether new heavy admissions must be held.
-    let mut block_reason = None;
-    if telemetry.memory_pressure >= MemoryPressure::Warning {
-        block_reason = Some(AdmissionBlockReason::MemoryPressure {
-            level: telemetry.memory_pressure,
-        });
-    } else if comp_ratio >= policy.compressor_critical_ratio {
-        block_reason = Some(AdmissionBlockReason::CompressorPressure {
-            ratio_pct: comp_pct,
-        });
-    } else if telemetry.swap_used_bytes >= policy.swap_critical_bytes {
-        block_reason = Some(AdmissionBlockReason::SwapPressure { used_mib: swap_mib });
-    } else if telemetry.thermal_state >= ThermalState::Serious {
-        block_reason = Some(AdmissionBlockReason::ThermalThrottling {
-            state: telemetry.thermal_state,
-        });
+    let (mut pressure_heavy_slots, pressure_tokens, state_qos, mut block_reason) =
+        if warmup_remaining > 0 {
+            let tokens = match controller.state {
+                PressureState::Critical => 1,
+                PressureState::Pressured => ((base_tokens as f64 * 0.34).floor() as usize).max(1),
+                PressureState::Elevated => ((base_tokens as f64 * 0.5).floor() as usize).max(1),
+                PressureState::Normal => base_tokens,
+            };
+            let qos = if controller.state == PressureState::Normal {
+                QosTier::Utility
+            } else {
+                QosTier::Background
+            };
+            (
+                0,
+                tokens,
+                qos,
+                Some(AdmissionBlockReason::Warmup {
+                    remaining_ms: warmup_remaining,
+                }),
+            )
+        } else {
+            match controller.state {
+                PressureState::Normal => (
+                    policy.default_heavy_slots,
+                    base_tokens,
+                    QosTier::Utility,
+                    None,
+                ),
+                PressureState::Elevated => (
+                    policy.default_heavy_slots.min(1),
+                    ((base_tokens as f64 * 0.5).floor() as usize).max(1),
+                    QosTier::Background,
+                    None,
+                ),
+                PressureState::Pressured => {
+                    let detail = format_pressure_detail(controller, policy);
+                    (
+                        0,
+                        ((base_tokens as f64 * 0.34).floor() as usize).max(1),
+                        QosTier::Background,
+                        Some(AdmissionBlockReason::PressureHold {
+                            state: PressureState::Pressured,
+                            detail,
+                        }),
+                    )
+                }
+                PressureState::Critical => {
+                    let detail = format_pressure_detail(controller, policy);
+                    (
+                        0,
+                        1,
+                        QosTier::Background,
+                        Some(AdmissionBlockReason::PressureHold {
+                            state: PressureState::Critical,
+                            detail,
+                        }),
+                    )
+                }
+            }
+        };
+
+    // Starvation trickle: allow 1 slot in Pressured when 0 active holders and queue head waited >= max_wait.
+    // Never trickles in Critical or during warmup.
+    if warmup_remaining == 0
+        && controller.state == PressureState::Pressured
+        && policy.starvation.allow_in_pressured
+        && active_holders == 0
+        && queue_head_wait_ms.is_some_and(|w| w >= policy.starvation.max_wait_ms)
+    {
+        pressure_heavy_slots = policy.starvation.trickle_slots.max(1);
+        block_reason = None;
     }
 
-    // Compute pressure-adjusted heavy slot limit.
-    let pressure_heavy_slots = if block_reason.is_some() {
-        0
-    } else if comp_ratio >= policy.compressor_warn_ratio
-        || telemetry.swap_used_bytes >= policy.swap_warn_bytes
-        || telemetry.thermal_state == ThermalState::Fair
-    {
-        policy.default_heavy_slots.min(1)
-    } else {
-        policy.default_heavy_slots
-    };
-
-    // Apply supervisor override: never weakens a hard safety hold, can tighten or adjust normal ceiling.
+    // Apply supervisor override: never weakens a safety hold, can tighten ceiling.
     let heavy_slot_limit = match cap_override.heavy_slots {
         Some(0) => {
             if block_reason.is_none() {
@@ -228,35 +1300,10 @@ pub fn compute_budget(
             if block_reason.is_some() {
                 0
             } else {
-                override_slots.min(pressure_heavy_slots.max(override_slots))
+                override_slots.min(pressure_heavy_slots)
             }
         }
         None => pressure_heavy_slots,
-    };
-
-    // If pressure already reduced normal slots (e.g. warn -> 1), cap override should still respect
-    // the tighter of override vs pressure warning.
-    let heavy_slot_limit = match cap_override.heavy_slots {
-        Some(override_slots) if block_reason.is_none() => override_slots.min(pressure_heavy_slots),
-        _ => heavy_slot_limit,
-    };
-
-    // Compute pressure-adjusted jobserver token target.
-    let pressure_tokens = match (telemetry.memory_pressure, telemetry.thermal_state) {
-        (MemoryPressure::Critical, _) | (_, ThermalState::Critical) => 1,
-        (MemoryPressure::Warning, _) | (_, ThermalState::Serious) => (base_tokens / 3).max(1),
-        _ if comp_ratio >= policy.compressor_critical_ratio
-            || telemetry.swap_used_bytes >= policy.swap_critical_bytes =>
-        {
-            1
-        }
-        _ if comp_ratio >= policy.compressor_warn_ratio
-            || telemetry.swap_used_bytes >= policy.swap_warn_bytes
-            || telemetry.thermal_state == ThermalState::Fair =>
-        {
-            (base_tokens / 2).max(1)
-        }
-        _ => base_tokens,
     };
 
     let jobserver_token_target = match cap_override.jobserver_tokens {
@@ -264,24 +1311,32 @@ pub fn compute_budget(
         None => pressure_tokens,
     };
 
-    // Recommend Background (E-cores only) under thermal load, compressor/swap warning, or high 1m load.
     let load_threshold = base_pcores as f64;
-    let recommended_qos = if telemetry.memory_pressure >= MemoryPressure::Warning
-        || telemetry.thermal_state >= ThermalState::Fair
-        || comp_ratio >= policy.compressor_warn_ratio
-        || telemetry.swap_used_bytes >= policy.swap_warn_bytes
-        || telemetry.load_avg_1m >= load_threshold
-    {
-        QosTier::Background
-    } else {
-        QosTier::Utility
-    };
+    let recommended_qos =
+        if state_qos == QosTier::Background || controller.last_load_avg_1m >= load_threshold {
+            QosTier::Background
+        } else {
+            QosTier::Utility
+        };
 
     ResourceBudget {
         heavy_slot_limit,
         jobserver_token_target,
         recommended_qos,
         admission_block_reason: block_reason,
+    }
+}
+
+fn format_pressure_detail(controller: &ControllerState, cfg: &PolicyConfig) -> String {
+    let reasons = controller.reasons(cfg);
+    let reason_part = if reasons.is_empty() {
+        format!("pressure state {}", controller.state)
+    } else {
+        reasons.join(", ")
+    };
+    match controller.exit_condition(cfg) {
+        Some(exit) => format!("{reason_part}; {exit}"),
+        None => reason_part,
     }
 }
 
@@ -335,13 +1390,18 @@ impl GateState {
         Self::default()
     }
 
+    pub fn queue_head_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        self.queue
+            .front()
+            .map(|front| now_ms.saturating_sub(front.enqueued_at_ms))
+    }
+
     /// Pure transition: enqueue a new client request and admit immediately if capacity allows.
     pub fn enqueue(&self, req: QueuedRequest, budget: &ResourceBudget) -> (Self, Vec<GateEvent>) {
         let mut next = self.clone();
         next.queue.push_back(req);
         let (admitted_state, mut events) = next.drain_admissible(budget);
 
-        // If the newly enqueued request is still in the queue, notify it immediately.
         if let Some(pos) = admitted_state.queue.iter().position(|q| {
             !events
                 .iter()
@@ -395,7 +1455,6 @@ impl GateState {
 
         let (admitted_state, mut events) = next.drain_admissible(budget);
 
-        // Notify remaining queued clients if their position or active slot count changed.
         if !admitted_state.queue.is_empty() {
             events.extend(admitted_state.queued_notifications(budget));
         }
@@ -509,181 +1568,492 @@ pub fn compute_leaked_tokens(
 mod tests {
     use super::*;
 
-    const GIB: u64 = 1024 * 1024 * 1024;
+    const GIB_U64: u64 = 1024 * 1024 * 1024;
+    const PAGES_PER_MIB_16K: u64 = 64; // 64 * 16 KiB = 1 MiB
 
     fn sample_topology() -> HardwareTopology {
         HardwareTopology {
             perf_cores: 8,
             efficiency_cores: 4,
-            total_memory_bytes: 32 * GIB,
+            total_memory_bytes: 32 * GIB_U64,
         }
     }
 
-    fn nominal_telemetry() -> TelemetrySnapshot {
+    fn nominal_telemetry(timestamp_ms: u64) -> TelemetrySnapshot {
         TelemetrySnapshot {
-            timestamp_ms: 1_000,
+            timestamp_ms,
             memory_pressure: MemoryPressure::Normal,
             thermal_state: ThermalState::Nominal,
-            compressor_bytes: 2 * GIB,
-            internal_bytes: 10 * GIB,
-            purgeable_bytes: GIB,
-            pageouts: 0,
+            compressor_bytes: 2 * GIB_U64,
+            internal_bytes: 10 * GIB_U64,
+            purgeable_bytes: GIB_U64,
             swap_used_bytes: 0,
             swap_total_bytes: 0,
             load_avg_1m: 2.0,
+            page_size_bytes: 16_384,
+            raw_pressure_level: 1,
+            memorystatus_level: Some(70),
+            swapfile_cnt: 0,
+            swapfile_limit: 100,
+            swapfile_size_max: GIB_U64,
+            vm_volume_free_bytes: 176 * GIB_U64,
+            ..TelemetrySnapshot::default()
         }
+    }
+
+    fn advance_seconds(
+        mut ctrl: ControllerState,
+        mut snap: TelemetrySnapshot,
+        topo: &HardwareTopology,
+        cfg: &PolicyConfig,
+        seconds: u64,
+        swapin_mib_per_s: u64,
+        swapout_mib_per_s: u64,
+    ) -> (ControllerState, TelemetrySnapshot) {
+        for _ in 0..seconds {
+            snap.timestamp_ms += 1_000;
+            snap.swapins += swapin_mib_per_s * PAGES_PER_MIB_16K;
+            snap.swapouts += swapout_mib_per_s * PAGES_PER_MIB_16K;
+            ctrl = step(&ctrl, &snap, topo, cfg);
+        }
+        (ctrl, snap)
     }
 
     #[test]
     fn nominal_budget_uses_default_slots_and_reserved_pcores() {
-        let budget = compute_budget(
-            &sample_topology(),
-            &nominal_telemetry(),
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let snap0 = nominal_telemetry(0);
+        let ctrl = ControllerState::new(&snap0, &topo, &cfg);
+        let (ctrl, _) = advance_seconds(ctrl, snap0, &topo, &cfg, 5, 0, 0);
+
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(ctrl.state, PressureState::Normal);
         assert_eq!(budget.heavy_slot_limit, 2);
-        assert_eq!(budget.jobserver_token_target, 6); // 8 P-cores - 2 interactive reserve
+        assert_eq!(budget.jobserver_token_target, 6);
         assert_eq!(budget.recommended_qos, QosTier::Utility);
         assert_eq!(budget.admission_block_reason, None);
     }
 
     #[test]
-    fn warning_memory_pressure_holds_admissions_and_shrinks_tokens() {
-        let mut telemetry = nominal_telemetry();
-        telemetry.memory_pressure = MemoryPressure::Warning;
+    fn warn_with_cold_swap_degrades_to_one_slot() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.memory_pressure = MemoryPressure::Warning;
+        snap.raw_pressure_level = 2;
+        snap.swap_used_bytes = 23 * GIB_U64;
+        snap.swap_total_bytes = 24 * GIB_U64;
+        snap.compressor_bytes = 16 * GIB_U64; // 50% of 32 GiB
 
-        let budget = compute_budget(
-            &sample_topology(),
-            &telemetry,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
-        assert_eq!(budget.heavy_slot_limit, 0);
-        assert_eq!(budget.jobserver_token_target, 2);
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        // After 5 seconds (past 3s elevated escalate_after and 5s warmup) with 0 swap rates:
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 5, 0, 0);
+
+        assert_eq!(ctrl.state, PressureState::Elevated);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(budget.heavy_slot_limit, 1);
+        assert_eq!(budget.jobserver_token_target, 3);
         assert_eq!(budget.recommended_qos, QosTier::Background);
-        assert_eq!(
+        assert_eq!(budget.admission_block_reason, None);
+    }
+
+    #[test]
+    fn warn_with_active_swapin_holds_after_dwell() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.memory_pressure = MemoryPressure::Warning;
+        snap.raw_pressure_level = 2;
+
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        // Active swap-in at 200 MiB/s for 5s -> pressured or critical.
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 5, 200, 0);
+
+        assert!(
+            ctrl.state >= PressureState::Pressured,
+            "expected Pressured or Critical, got {:?}",
+            ctrl.state
+        );
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(budget.heavy_slot_limit, 0);
+        assert!(matches!(
             budget.admission_block_reason,
-            Some(AdmissionBlockReason::MemoryPressure {
-                level: MemoryPressure::Warning
-            })
+            Some(AdmissionBlockReason::PressureHold { .. })
+        ));
+    }
+
+    #[test]
+    fn kernel_critical_escalates_immediately() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let snap0 = nominal_telemetry(0);
+        let ctrl = ControllerState::new(&snap0, &topo, &cfg);
+        assert_eq!(ctrl.state, PressureState::Normal);
+
+        let mut crit = nominal_telemetry(1_000);
+        crit.memory_pressure = MemoryPressure::Critical;
+        crit.raw_pressure_level = 4;
+        let ctrl = step(&ctrl, &crit, &topo, &cfg);
+        assert_eq!(ctrl.state, PressureState::Critical);
+    }
+
+    #[test]
+    fn hysteresis_does_not_flap() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let snap0 = nominal_telemetry(0);
+        let ctrl = ControllerState::new(&snap0, &topo, &cfg);
+
+        // Drive swap-in at 40 MiB/s until we enter Pressured (5s dwell after crossing 32 MiB/s).
+        let (mut ctrl, mut snap) = advance_seconds(ctrl, snap0, &topo, &cfg, 10, 40, 0);
+        assert_eq!(ctrl.state, PressureState::Pressured);
+
+        // Oscillate between 30 and 34 MiB/s for 90 seconds: must stay Pressured (exit is < 8 MiB/s).
+        for i in 0..90 {
+            let rate = if i % 2 == 0 { 30 } else { 34 };
+            let (next_ctrl, next_snap) = advance_seconds(ctrl, snap, &topo, &cfg, 1, rate, 0);
+            ctrl = next_ctrl;
+            snap = next_snap;
+            assert_eq!(
+                ctrl.state,
+                PressureState::Pressured,
+                "flapped out of Pressured at iteration {i} (ewma={:.2})",
+                ctrl.ewma.swapin_mib_per_s
+            );
+        }
+
+        // Now drop swap-in to 0 MiB/s: EWMA decays below 8 MiB/s, then must wait 60s to relax.
+        let mut secs_below_exit = 0u64;
+        let mut relaxed_at_below_secs = None;
+        for _ in 0..120 {
+            let (next_ctrl, next_snap) = advance_seconds(ctrl, snap, &topo, &cfg, 1, 0, 0);
+            ctrl = next_ctrl;
+            snap = next_snap;
+            if ctrl.ewma.swapin_mib_per_s < 8.0 {
+                secs_below_exit += 1;
+            }
+            if ctrl.state == PressureState::Elevated {
+                relaxed_at_below_secs = Some(secs_below_exit);
+                break;
+            }
+        }
+        assert_eq!(ctrl.state, PressureState::Elevated);
+        assert!(
+            relaxed_at_below_secs.is_some_and(|s| s >= 60),
+            "relaxed too early: {relaxed_at_below_secs:?}s below exit"
         );
     }
 
     #[test]
-    fn compressor_and_swap_pressure_trigger_early_backpressure() {
-        let mut warn_comp = nominal_telemetry();
-        warn_comp.compressor_bytes = 9 * GIB; // 28% of 32 GiB
-        let b_warn = compute_budget(
-            &sample_topology(),
-            &warn_comp,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
-        assert_eq!(b_warn.heavy_slot_limit, 1);
-        assert_eq!(b_warn.jobserver_token_target, 3);
-        assert_eq!(b_warn.recommended_qos, QosTier::Background);
+    fn relaxes_one_step_at_a_time() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.memory_pressure = MemoryPressure::Critical;
+        snap.raw_pressure_level = 4;
 
-        let mut crit_comp = nominal_telemetry();
-        crit_comp.compressor_bytes = 14 * GIB; // 43.75% of 32 GiB
-        let b_crit = compute_budget(
-            &sample_topology(),
-            &crit_comp,
-            &PolicyConfig::default(),
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        assert_eq!(ctrl.state, PressureState::Critical);
+
+        // Pressure clears completely.
+        snap.memory_pressure = MemoryPressure::Normal;
+        snap.raw_pressure_level = 1;
+
+        // First tick starts the 30s relax timer for Critical -> Pressured.
+        let (ctrl, snap) = advance_seconds(ctrl, snap, &topo, &cfg, 30, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Critical);
+        let (ctrl, snap) = advance_seconds(ctrl, snap, &topo, &cfg, 1, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Pressured);
+
+        // Pressured -> Elevated takes 60s.
+        let (ctrl, snap) = advance_seconds(ctrl, snap, &topo, &cfg, 59, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Pressured);
+        let (ctrl, snap) = advance_seconds(ctrl, snap, &topo, &cfg, 1, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Elevated);
+
+        // Elevated -> Normal takes 30s.
+        let (ctrl, snap) = advance_seconds(ctrl, snap, &topo, &cfg, 29, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Elevated);
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 1, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Normal);
+    }
+
+    #[test]
+    fn legacy_static_disabled_by_default() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.compressor_bytes = 20 * GIB_U64; // 62.5% of RAM
+        snap.swap_used_bytes = 23 * GIB_U64;
+        snap.swap_total_bytes = 24 * GIB_U64;
+
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 10, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Normal);
+    }
+
+    #[test]
+    fn legacy_static_enabled_holds() {
+        let topo = sample_topology();
+        let mut cfg = PolicyConfig::default();
+        cfg.memory.legacy_static.compressor_ratio = Some(LegacyStaticThresholds {
+            elevated: 0.25,
+            pressured: 0.40,
+        });
+        cfg.memory.legacy_static.swap_used_gib = Some(LegacyStaticThresholds {
+            elevated: 4.0,
+            pressured: 8.0,
+        });
+
+        let mut snap = nominal_telemetry(0);
+        snap.compressor_bytes = 16 * GIB_U64; // 50% >= 40%
+        snap.swap_used_bytes = 10 * GIB_U64; // 10 GiB >= 8 GiB
+        snap.swap_total_bytes = 12 * GIB_U64;
+
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 6, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Pressured);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(budget.heavy_slot_limit, 0);
+    }
+
+    #[test]
+    fn starvation_trickle_after_max_wait_not_in_critical() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.thermal_state = ThermalState::Serious; // maps to Pressured
+
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 6, 0, 0);
+        assert_eq!(ctrl.state, PressureState::Pressured);
+
+        // Before max_wait: held at 0 slots.
+        let b_before = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, Some(60_000));
+        assert_eq!(b_before.heavy_slot_limit, 0);
+
+        // After 10m with 0 active holders: trickle 1 slot.
+        let b_trickle = compute_budget(
+            &topo,
+            &ctrl,
+            &cfg,
             &CapOverride::default(),
+            0,
+            Some(600_000),
+        );
+        assert_eq!(b_trickle.heavy_slot_limit, 1);
+        assert_eq!(b_trickle.admission_block_reason, None);
+
+        // With 1 active holder already running: back to 0 (no second trickle).
+        let b_busy = compute_budget(
+            &topo,
+            &ctrl,
+            &cfg,
+            &CapOverride::default(),
+            1,
+            Some(600_000),
+        );
+        assert_eq!(b_busy.heavy_slot_limit, 0);
+
+        // In Critical: NEVER trickles even after 10m with 0 active holders.
+        let mut crit_snap = nominal_telemetry(7_000);
+        crit_snap.memory_pressure = MemoryPressure::Critical;
+        let crit_ctrl = step(&ctrl, &crit_snap, &topo, &cfg);
+        assert_eq!(crit_ctrl.state, PressureState::Critical);
+        let b_crit = compute_budget(
+            &topo,
+            &crit_ctrl,
+            &cfg,
+            &CapOverride::default(),
+            0,
+            Some(900_000),
         );
         assert_eq!(b_crit.heavy_slot_limit, 0);
-        assert_eq!(b_crit.jobserver_token_target, 1);
+    }
+
+    #[test]
+    fn counter_regression_yields_zero_rate() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = nominal_telemetry(0);
+        snap.swapins = 10_000;
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+
+        snap.timestamp_ms = 1_000;
+        snap.swapins = 16_400; // +6400 pages = +100 MiB/s
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        assert!((ctrl.ewma.swapin_mib_per_s - 100.0).abs() < 0.01);
+
+        // Counter goes backwards -> rate resets to 0.0 and reseeds.
+        snap.timestamp_ms = 2_000;
+        snap.swapins = 500;
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        assert_eq!(ctrl.ewma.swapin_mib_per_s, 0.0);
+        assert_eq!(ctrl.last_counters.unwrap().swapins, 500);
+    }
+
+    #[test]
+    fn warmup_defers_admission() {
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let snap0 = nominal_telemetry(1_000);
+        let ctrl = ControllerState::new(&snap0, &topo, &cfg);
+
+        let b_cold = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b_cold.heavy_slot_limit, 0);
         assert!(matches!(
-            b_crit.admission_block_reason,
-            Some(AdmissionBlockReason::CompressorPressure { .. })
+            b_cold.admission_block_reason,
+            Some(AdmissionBlockReason::Warmup { remaining_ms: 5000 })
         ));
 
-        let mut crit_swap = nominal_telemetry();
-        crit_swap.swap_used_bytes = 9 * GIB;
-        let b_swap = compute_budget(
-            &sample_topology(),
-            &crit_swap,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
+        let (ctrl, _) = advance_seconds(ctrl, snap0, &topo, &cfg, 5, 0, 0);
+        let b_warm = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b_warm.heavy_slot_limit, 2);
+        assert_eq!(b_warm.admission_block_reason, None);
+    }
+
+    #[test]
+    fn live_fixture_2026_12_12_classifies_pressured_or_worse() {
+        // Live telemetry measured 2026-12-12 on 32 GiB M2 Pro:
+        // RAM 32 GiB / 16 KiB pages, kernel WARN (2), memorystatus_level 36%,
+        // compressor 1,063,665 pages (16.23 GiB), swap 23,470 / 24,576 MiB (24 files, limit 100),
+        // swap-in ~10,000 pages/s (~156 MiB/s), swap-out ~12,000 pages/s (~187.5 MiB/s),
+        // VM volume free 176 GiB, thermal Nominal.
+        let topo = sample_topology();
+        let cfg = PolicyConfig::default();
+        let mut snap = TelemetrySnapshot {
+            timestamp_ms: 0,
+            memory_pressure: MemoryPressure::Warning,
+            thermal_state: ThermalState::Nominal,
+            compressor_bytes: 1_063_665 * 16_384,
+            internal_bytes: 12 * GIB_U64,
+            purgeable_bytes: 0,
+            swap_used_bytes: 23_470 * 1024 * 1024,
+            swap_total_bytes: 24_576 * 1024 * 1024,
+            load_avg_1m: 9.5,
+            page_size_bytes: 16_384,
+            raw_pressure_level: 2,
+            memorystatus_level: Some(36),
+            decompressions: 0,
+            compressions: 0,
+            swapins: 0,
+            swapouts: 0,
+            pageins: 0,
+            total_uncompressed_pages_in_compressor: 2_146_617,
+            wire_count: 238_591,
+            active_count: 350_000,
+            inactive_count: 350_000,
+            free_count: 30_000,
+            speculative_count: 12_490,
+            swapfile_cnt: 24,
+            swapfile_limit: 100,
+            swapfile_size_max: GIB_U64,
+            vm_volume_free_bytes: 176 * GIB_U64,
+        };
+
+        let mut ctrl = ControllerState::new(&snap, &topo, &cfg);
+        for _ in 0..6 {
+            snap.timestamp_ms += 1_000;
+            snap.swapins += 10_000; // ~156.25 MiB/s
+            snap.swapouts += 12_000; // ~187.5 MiB/s
+            snap.decompressions += 60_000;
+            snap.compressions += 65_000;
+            ctrl = step(&ctrl, &snap, &topo, &cfg);
+        }
+
+        assert!(
+            ctrl.state >= PressureState::Pressured,
+            "live 2026-12-12 fixture should classify Pressured or worse, got {:?}",
+            ctrl.state
         );
-        assert_eq!(b_swap.heavy_slot_limit, 0);
-        assert_eq!(b_swap.jobserver_token_target, 1);
-        assert!(matches!(
-            b_swap.admission_block_reason,
-            Some(AdmissionBlockReason::SwapPressure { .. })
-        ));
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(budget.heavy_slot_limit, 0);
     }
 
     #[test]
     fn thermal_states_steer_qos_and_hold_admissions_at_serious() {
-        let mut fair = nominal_telemetry();
+        let topo = sample_topology();
+        let mut cfg = PolicyConfig::default();
+        cfg.sampling.warmup_ms = 0;
+        cfg.hysteresis.escalate_after = HysteresisDurations {
+            elevated_ms: 0,
+            pressured_ms: 0,
+            critical_ms: 0,
+        };
+
+        let mut fair = nominal_telemetry(1_000);
         fair.thermal_state = ThermalState::Fair;
-        let b_fair = compute_budget(
-            &sample_topology(),
-            &fair,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
+        let ctrl_fair = ControllerState::new(&fair, &topo, &cfg);
+        let b_fair = compute_budget(&topo, &ctrl_fair, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(ctrl_fair.state, PressureState::Elevated);
         assert_eq!(b_fair.heavy_slot_limit, 1);
         assert_eq!(b_fair.recommended_qos, QosTier::Background);
 
-        let mut serious = nominal_telemetry();
+        let mut serious = nominal_telemetry(1_000);
         serious.thermal_state = ThermalState::Serious;
-        let b_serious = compute_budget(
-            &sample_topology(),
-            &serious,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
+        let ctrl_serious = ControllerState::new(&serious, &topo, &cfg);
+        let b_serious =
+            compute_budget(&topo, &ctrl_serious, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(ctrl_serious.state, PressureState::Pressured);
         assert_eq!(b_serious.heavy_slot_limit, 0);
         assert_eq!(b_serious.jobserver_token_target, 2);
-        assert_eq!(
+        assert!(matches!(
             b_serious.admission_block_reason,
-            Some(AdmissionBlockReason::ThermalThrottling {
-                state: ThermalState::Serious
+            Some(AdmissionBlockReason::PressureHold {
+                state: PressureState::Pressured,
+                ..
             })
-        );
+        ));
     }
 
     #[test]
     fn supervisor_cap_override_tightens_but_cannot_bypass_safety_hold() {
+        let topo = sample_topology();
+        let mut cfg = PolicyConfig::default();
+        cfg.sampling.warmup_ms = 0;
+        cfg.hysteresis.escalate_after = HysteresisDurations {
+            elevated_ms: 0,
+            pressured_ms: 0,
+            critical_ms: 0,
+        };
         let cap = CapOverride {
             heavy_slots: Some(1),
             jobserver_tokens: Some(3),
         };
-        let b_nom = compute_budget(
-            &sample_topology(),
-            &nominal_telemetry(),
-            &PolicyConfig::default(),
-            &cap,
-        );
+
+        let ctrl_nom = ControllerState::new(&nominal_telemetry(1_000), &topo, &cfg);
+        let b_nom = compute_budget(&topo, &ctrl_nom, &cfg, &cap, 0, None);
         assert_eq!(b_nom.heavy_slot_limit, 1);
         assert_eq!(b_nom.jobserver_token_target, 3);
 
-        let mut warn = nominal_telemetry();
-        warn.memory_pressure = MemoryPressure::Warning;
-        let b_warn = compute_budget(&sample_topology(), &warn, &PolicyConfig::default(), &cap);
-        assert_eq!(b_warn.heavy_slot_limit, 0);
-        assert_eq!(b_warn.jobserver_token_target, 2);
+        let mut serious = nominal_telemetry(1_000);
+        serious.thermal_state = ThermalState::Serious;
+        let ctrl_press = ControllerState::new(&serious, &topo, &cfg);
+        let b_press = compute_budget(&topo, &ctrl_press, &cfg, &cap, 0, None);
+        assert_eq!(b_press.heavy_slot_limit, 0);
+        assert_eq!(b_press.jobserver_token_target, 2);
     }
 
     #[test]
     fn fifo_ordering_and_no_starvation_under_pressure() {
-        let nom_budget = compute_budget(
-            &sample_topology(),
-            &nominal_telemetry(),
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
-        let mut warn_tel = nominal_telemetry();
-        warn_tel.memory_pressure = MemoryPressure::Warning;
-        let warn_budget = compute_budget(
-            &sample_topology(),
-            &warn_tel,
-            &PolicyConfig::default(),
-            &CapOverride::default(),
-        );
+        let topo = sample_topology();
+        let mut cfg = PolicyConfig::default();
+        cfg.sampling.warmup_ms = 0;
+        cfg.hysteresis.escalate_after = HysteresisDurations {
+            elevated_ms: 0,
+            pressured_ms: 0,
+            critical_ms: 0,
+        };
+
+        let nom_ctrl = ControllerState::new(&nominal_telemetry(1_000), &topo, &cfg);
+        let nom_budget = compute_budget(&topo, &nom_ctrl, &cfg, &CapOverride::default(), 0, None);
+
+        let mut press_tel = nominal_telemetry(2_000);
+        press_tel.thermal_state = ThermalState::Serious;
+        let press_ctrl = ControllerState::new(&press_tel, &topo, &cfg);
+        let press_budget =
+            compute_budget(&topo, &press_ctrl, &cfg, &CapOverride::default(), 0, None);
 
         let state = GateState::new();
         let req = |id: u64| QueuedRequest {
@@ -693,7 +2063,6 @@ mod tests {
             enqueued_at_ms: id * 100,
         };
 
-        // Enqueue 4 requests with limit 2: #1 and #2 granted immediately, #3 and #4 queued.
         let (state, ev1) = state.enqueue(req(1), &nom_budget);
         assert!(matches!(ev1.as_slice(), [GateEvent::Grant { id: 1, .. }]));
         let (state, ev2) = state.enqueue(req(2), &nom_budget);
@@ -717,19 +2086,16 @@ mod tests {
             }]
         ));
 
-        // Pressure hits Warning: #1 and #2 keep running (no starvation!), #3 and #4 notified.
-        let (state, ev_warn) = state.on_budget_update(Some(&nom_budget), &warn_budget);
+        let (state, ev_press) = state.on_budget_update(Some(&nom_budget), &press_budget);
         assert_eq!(state.active_holders.len(), 2);
-        assert_eq!(ev_warn.len(), 2);
+        assert_eq!(ev_press.len(), 2);
 
-        // #1 finishes while Warning is active: #3 is NOT admitted yet.
-        let (state, ev_rel1) = state.release(1, &warn_budget);
+        let (state, ev_rel1) = state.release(1, &press_budget);
         assert_eq!(state.active_holders.len(), 1);
         assert_eq!(state.active_holders[0].id, 2);
         assert!(!ev_rel1.iter().any(|e| matches!(e, GateEvent::Grant { .. })));
 
-        // Pressure clears: #3 is admitted in FIFO order, #4 moves to pos 1.
-        let (state, ev_clear) = state.on_budget_update(Some(&warn_budget), &nom_budget);
+        let (state, ev_clear) = state.on_budget_update(Some(&press_budget), &nom_budget);
         assert_eq!(state.active_holders.len(), 2);
         assert_eq!(state.active_holders[1].id, 3);
         assert!(
@@ -746,7 +2112,6 @@ mod tests {
             }
         )));
 
-        // #4 cancels while queued: queue becomes empty cleanly.
         let (state, _) = state.release(4, &nom_budget);
         assert!(state.queue.is_empty());
     }

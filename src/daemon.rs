@@ -1,10 +1,12 @@
 use crate::core::{
-    CapOverride, GateEvent, GateState, PolicyConfig, QueuedRequest, ResourceBudget, compute_budget,
+    CapOverride, ControllerState, GateEvent, GateState, PolicyConfig, QueuedRequest,
+    ResourceBudget, TelemetrySnapshot, compute_budget, step,
 };
 use crate::jobserver::FifoJobserver;
 use crate::paths::GatePaths;
 use crate::protocol::{
-    ClientRequest, HeavySlotsStatus, STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot,
+    ClientRequest, HeavySlotsStatus, PressureStatus, STATUS_SCHEMA_VERSION, ServerMessage,
+    StatusSnapshot,
 };
 use crate::telemetry::{TelemetrySource, now_ms};
 use std::collections::HashMap;
@@ -117,11 +119,27 @@ pub fn run_daemon_foreground(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
 ) -> io::Result<()> {
+    run_daemon_foreground_with_factory(config, |_| telemetry)
+}
+
+/// Run the daemon in the foreground, creating the command channel before constructing
+/// telemetry so GCD memory-pressure callbacks can trigger immediate `TelemetryTick` evaluations.
+pub fn run_daemon_foreground_with_factory<F>(
+    config: DaemonConfig,
+    make_telemetry: F,
+) -> io::Result<()>
+where
+    F: FnOnce(Box<dyn Fn() + Send + Sync>) -> Arc<dyn TelemetrySource>,
+{
     let shutdown = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone())?;
 
     let (tx, rx) = mpsc::channel();
+    let notify_tx = tx.clone();
+    let telemetry = make_telemetry(Box::new(move || {
+        let _ = notify_tx.send(DaemonCommand::TelemetryTick);
+    }));
     run_daemon_inner(config, telemetry, shutdown, tx, rx, None)
 }
 
@@ -155,13 +173,16 @@ fn run_daemon_inner(
     listener.set_nonblocking(true)?;
 
     let topology = telemetry.topology();
-    let initial_sample = telemetry.sample();
+    let mut last_sample = telemetry.sample();
+    let mut controller = ControllerState::new(&last_sample, &topology, &config.policy);
     let mut state = GateState::new();
     let mut budget = compute_budget(
         &topology,
-        &initial_sample,
+        &controller,
         &config.policy,
         &state.cap_override,
+        state.active_holders.len(),
+        state.queue_head_wait_ms(last_sample.timestamp_ms),
     );
 
     let mut jobserver = match FifoJobserver::create(
@@ -186,9 +207,11 @@ fn run_daemon_inner(
         started_at_ms,
         &config.paths,
         &state,
+        &controller,
+        &config.policy,
         &budget,
         &jobserver,
-        initial_sample,
+        last_sample,
         topology,
     );
     let _ = write_status_atomic(&config.paths.status_file, &snapshot);
@@ -254,7 +277,7 @@ fn run_daemon_inner(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
-        let (last_sample, pending_events, cap_reply) = match cmd {
+        let (pending_events, cap_reply) = match cmd {
             DaemonCommand::Shutdown => break,
             DaemonCommand::Acquire {
                 client_id,
@@ -263,29 +286,44 @@ fn run_daemon_inner(
                 reply,
             } => {
                 clients.insert(client_id, reply);
-                let sample = telemetry.sample();
-                let new_budget =
-                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
                 let req = QueuedRequest {
                     id: client_id,
                     pid,
                     command,
-                    enqueued_at_ms: now_ms(),
+                    enqueued_at_ms: last_sample.timestamp_ms,
                 };
+                let new_budget = compute_budget(
+                    &topology,
+                    &controller,
+                    &config.policy,
+                    &state.cap_override,
+                    state.active_holders.len(),
+                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                );
                 let (next_state, events) = state.enqueue(req, &new_budget);
                 state = next_state;
                 budget = new_budget;
-                (sample, events, None)
+                (events, None)
             }
             DaemonCommand::Release { client_id } => {
                 clients.remove(&client_id);
-                let sample = telemetry.sample();
-                let new_budget =
-                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
+                let active_after = state
+                    .active_holders
+                    .iter()
+                    .filter(|h| h.id != client_id)
+                    .count();
+                let new_budget = compute_budget(
+                    &topology,
+                    &controller,
+                    &config.policy,
+                    &state.cap_override,
+                    active_after,
+                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                );
                 let (next_state, events) = state.release(client_id, &new_budget);
                 state = next_state;
                 budget = new_budget;
-                (sample, events, None)
+                (events, None)
             }
             DaemonCommand::SetCap {
                 heavy_slots,
@@ -303,12 +341,13 @@ fn run_daemon_inner(
                 };
                 let prev_budget = budget.clone();
                 let updated_state = state.with_cap_override(next_override);
-                let sample = telemetry.sample();
                 let new_budget = compute_budget(
                     &topology,
-                    &sample,
+                    &controller,
                     &config.policy,
                     &updated_state.cap_override,
+                    updated_state.active_holders.len(),
+                    updated_state.queue_head_wait_ms(last_sample.timestamp_ms),
                 );
                 let (next_state, events) =
                     updated_state.on_budget_update(Some(&prev_budget), &new_budget);
@@ -319,20 +358,43 @@ fn run_daemon_inner(
                     heavy_slot_limit: budget.heavy_slot_limit,
                     jobserver_token_target: budget.jobserver_token_target,
                 };
-                (sample, events, Some((reply, msg)))
+                (events, Some((reply, msg)))
             }
             DaemonCommand::TelemetryTick => {
                 let sample = telemetry.sample();
+                let prev_pressure_state = controller.state;
+                controller = step(&controller, &sample, &topology, &config.policy);
+                if controller.state != prev_pressure_state {
+                    let reasons = controller.reasons(&config.policy);
+                    eprintln!(
+                        "resource-gate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
+                        prev_pressure_state,
+                        controller.state,
+                        controller.signal_levels.raw_max(),
+                        sample.raw_pressure_level,
+                        controller.ewma.swapin_mib_per_s,
+                        controller.ewma.swapout_mib_per_s,
+                        reasons.join("; "),
+                    );
+                }
+                last_sample = sample;
+
                 let prev_budget = budget.clone();
-                let new_budget =
-                    compute_budget(&topology, &sample, &config.policy, &state.cap_override);
+                let new_budget = compute_budget(
+                    &topology,
+                    &controller,
+                    &config.policy,
+                    &state.cap_override,
+                    state.active_holders.len(),
+                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                );
                 let (next_state, events) = state.on_budget_update(Some(&prev_budget), &new_budget);
                 state = next_state;
                 budget = new_budget;
                 let _ = jobserver.resize(budget.jobserver_token_target);
                 let active_builds = telemetry.count_active_build_processes();
                 let _ = jobserver.check_and_recover_leaks(active_builds, Instant::now());
-                (sample, events, None)
+                (events, None)
             }
         };
 
@@ -342,6 +404,8 @@ fn run_daemon_inner(
             started_at_ms,
             &config.paths,
             &state,
+            &controller,
+            &config.policy,
             &budget,
             &jobserver,
             last_sample,
@@ -365,7 +429,7 @@ fn run_daemon_inner(
 fn dispatch_events(
     clients: &HashMap<u64, Sender<ServerMessage>>,
     events: Vec<GateEvent>,
-    telemetry: &crate::core::TelemetrySnapshot,
+    telemetry: &TelemetrySnapshot,
 ) {
     for event in events {
         match event {
@@ -513,9 +577,11 @@ fn build_status_snapshot(
     started_at_ms: u64,
     paths: &GatePaths,
     state: &GateState,
+    controller: &ControllerState,
+    policy: &PolicyConfig,
     budget: &ResourceBudget,
     jobserver: &FifoJobserver,
-    telemetry: crate::core::TelemetrySnapshot,
+    telemetry: TelemetrySnapshot,
     topology: crate::core::HardwareTopology,
 ) -> StatusSnapshot {
     StatusSnapshot {
@@ -534,6 +600,12 @@ fn build_status_snapshot(
             queue: state.queue.iter().cloned().collect(),
         },
         jobserver: jobserver.status(state.cap_override.jobserver_tokens),
+        pressure: PressureStatus {
+            state: controller.state,
+            since_ms: controller.since_ms,
+            reasons: controller.reasons(policy),
+            signals: controller.signals(policy),
+        },
         telemetry,
         topology,
         recommended_qos: budget.recommended_qos,
