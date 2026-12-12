@@ -8,6 +8,7 @@ self:
 let
   cfg = config.services.resource-gate;
   defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  yamlFormat = pkgs.formats.yaml { };
 in
 {
   options.services.resource-gate = {
@@ -19,16 +20,22 @@ in
       description = "The resource-gate package to run.";
     };
 
+    settings = lib.mkOption {
+      type = yamlFormat.type;
+      default = { };
+      description = "YAML configuration settings written to resource-gate.yaml and passed via --config.";
+    };
+
     heavySlots = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 2;
-      description = "Default maximum concurrent heavy-command slots.";
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional CLI override for maximum concurrent heavy-command slots in normal state.";
     };
 
     interactivePcoreReserve = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 2;
-      description = "Number of performance cores reserved for interactive responsiveness.";
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Optional CLI override for performance cores reserved for interactive responsiveness.";
     };
 
     socketPath = lib.mkOption {
@@ -64,7 +71,7 @@ in
 
   config = lib.mkIf cfg.enable {
     launchd.agents.resource-gate = import ./launchd-agent.nix {
-      inherit lib cfg;
+      inherit lib pkgs cfg;
       package = cfg.package;
     };
   };

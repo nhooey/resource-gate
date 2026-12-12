@@ -1,16 +1,27 @@
 {
   lib,
+  pkgs,
   package,
   cfg,
 }:
+let
+  yamlFormat = pkgs.formats.yaml { };
+  configFile = yamlFormat.generate "resource-gate.yaml" cfg.settings;
+in
 {
   enable = true;
   config = {
     ProgramArguments = [
       "${lib.getExe package}"
       "daemon"
+      "--config"
+      "${configFile}"
+    ]
+    ++ lib.optionals (cfg.heavySlots != null) [
       "--heavy-slots"
       (toString cfg.heavySlots)
+    ]
+    ++ lib.optionals (cfg.interactivePcoreReserve != null) [
       "--interactive-pcore-reserve"
       (toString cfg.interactivePcoreReserve)
     ]

@@ -8,6 +8,7 @@ self:
 let
   cfg = config.services.resource-gate;
   defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  yamlFormat = pkgs.formats.yaml { };
 in
 {
   options.services.resource-gate = {
@@ -19,16 +20,22 @@ in
       description = "The resource-gate package to run.";
     };
 
+    settings = lib.mkOption {
+      type = yamlFormat.type;
+      default = { };
+      description = "YAML configuration settings written to resource-gate.yaml and passed via --config.";
+    };
+
     heavySlots = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 2;
-      description = "Default maximum concurrent heavy-command slots.";
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional CLI override for maximum concurrent heavy-command slots in normal state.";
     };
 
     interactivePcoreReserve = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 2;
-      description = "Number of performance cores reserved for interactive responsiveness.";
+      type = lib.types.nullOr lib.types.ints.unsigned;
+      default = null;
+      description = "Optional CLI override for performance cores reserved for interactive responsiveness.";
     };
 
     socketPath = lib.mkOption {
@@ -51,7 +58,7 @@ in
 
     logPath = lib.mkOption {
       type = lib.types.str;
-      default = "/tmp/resource-gate.log";
+      default = "~/Library/Logs/resource-gate.log";
       description = "Log file path for launchd stdout/stderr.";
     };
 
@@ -66,7 +73,7 @@ in
     launchd.user.agents.resource-gate = {
       serviceConfig =
         (import ./launchd-agent.nix {
-          inherit lib cfg;
+          inherit lib pkgs cfg;
           package = cfg.package;
         }).config;
     };
