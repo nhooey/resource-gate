@@ -46,28 +46,35 @@
 
       perSystem =
         {
+          lib,
           pkgs,
           ...
         }:
         let
           craneLib = crane.mkLib pkgs;
-          src = craneLib.cleanCargoSource ./.;
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = craneLib.fileset.commonCargoSources ./.;
+          };
 
           commonArgs = {
             inherit src;
             strictDeps = true;
-            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
               pkgs.libiconv
             ];
-            LIBCLANG_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages.libclang.lib}/lib";
+            LIBCLANG_PATH = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages.libclang.lib}/lib";
           };
 
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          withArtifacts = commonArgs // {
+            inherit cargoArtifacts;
+          };
 
           resource-gate = craneLib.buildPackage (
-            commonArgs
+            withArtifacts
             // {
-              inherit cargoArtifacts;
+              doCheck = false;
               meta.mainProgram = "resource-gate";
             }
           );
@@ -82,17 +89,16 @@
             inherit resource-gate;
 
             resource-gate-clippy = craneLib.cargoClippy (
-              commonArgs
+              withArtifacts
               // {
-                inherit cargoArtifacts;
                 cargoClippyExtraArgs = "--all-targets -- --deny warnings";
               }
             );
 
-            resource-gate-test = craneLib.cargoTest (
-              commonArgs
+            resource-gate-nextest = craneLib.cargoNextest (
+              withArtifacts
               // {
-                inherit cargoArtifacts;
+                cargoNextestExtraArgs = "--no-fail-fast";
               }
             );
           };
@@ -110,11 +116,12 @@
             motd = "resource-gate devshell — run `menu` to list commands.";
             packages = [
               pkgs.cargo
+              pkgs.cargo-nextest
               pkgs.clippy
               pkgs.rustc
               pkgs.rustfmt
             ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
               pkgs.libiconv
             ];
             commands = [
