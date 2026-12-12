@@ -2,14 +2,18 @@ use clap::{Parser, Subcommand};
 use resource_gate::client::{
     RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
 };
-use resource_gate::core::PolicyConfig;
+use resource_gate::config::Config;
+use resource_gate::core::{ControllerState, step};
 use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use resource_gate::paths::GatePaths;
-use resource_gate::telemetry::NativeTelemetry;
+use resource_gate::telemetry::{NativeTelemetry, TelemetrySource};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -18,6 +22,10 @@ use std::time::Duration;
     about = "macOS-aware resource coordination daemon (GNU Make 4.4 FIFO jobserver + Unix-socket heavy-command admission queue) and CLI wrapper"
 )]
 struct Cli {
+    /// Path to YAML configuration file (defaults to $XDG_CONFIG_HOME/resource-gate/config.yaml).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
     /// Override the daemon Unix domain socket path.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
@@ -35,20 +43,29 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum ConfigCommands {
+    /// Print the default YAML configuration to stdout.
+    PrintDefault,
+
+    /// Load and validate the YAML configuration file.
+    Check,
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
     /// Run the long-lived macOS resource-gate daemon.
     Daemon {
-        /// Default maximum concurrent heavy-command slots.
-        #[arg(long, default_value_t = 2)]
-        heavy_slots: usize,
+        /// Override maximum concurrent heavy-command slots in normal state.
+        #[arg(long)]
+        heavy_slots: Option<usize>,
 
-        /// Performance cores reserved for interactive responsiveness.
-        #[arg(long, default_value_t = 2)]
-        interactive_pcore_reserve: usize,
+        /// Override performance cores reserved for interactive responsiveness.
+        #[arg(long)]
+        interactive_pcore_reserve: Option<usize>,
 
-        /// Telemetry polling interval in milliseconds.
-        #[arg(long, default_value_t = 1000)]
-        tick_ms: u64,
+        /// Override telemetry polling interval in milliseconds.
+        #[arg(long)]
+        tick_ms: Option<u64>,
     },
 
     /// Acquire a heavy-command slot and run a command with macOS QoS wrapping.
@@ -83,6 +100,108 @@ enum Commands {
         #[arg(long)]
         reset: bool,
     },
+
+    /// Inspect or validate YAML configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
+    },
+
+    /// Read-only telemetry recorder for host calibration.
+    Sample {
+        /// Sampling interval (e.g. 1s, 500ms).
+        #[arg(long, default_value = "1s")]
+        interval: String,
+
+        /// Total recording duration (e.g. 10m, 24h).
+        #[arg(long, default_value = "10m")]
+        duration: String,
+
+        /// Emit one JSON object per line (JSONL).
+        #[arg(long)]
+        jsonl: bool,
+    },
+}
+
+fn run_sample(
+    config: &Config,
+    interval_str: &str,
+    duration_str: &str,
+    jsonl: bool,
+) -> Result<(), String> {
+    let interval = humantime::parse_duration(interval_str)
+        .map_err(|e| format!("invalid --interval '{interval_str}': {e}"))?;
+    if interval.is_zero() {
+        return Err("--interval must be greater than 0".to_string());
+    }
+    let duration = humantime::parse_duration(duration_str)
+        .map_err(|e| format!("invalid --duration '{duration_str}': {e}"))?;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone());
+
+    let telemetry = NativeTelemetry::new(None);
+    let topology = telemetry.topology();
+    let policy = config.to_policy_config();
+
+    let first = telemetry.sample();
+    let mut controller = ControllerState::new(&first, &topology, &policy);
+    let start = Instant::now();
+    let mut stdout = io::stdout().lock();
+
+    let mut emit = |snap: &resource_gate::core::TelemetrySnapshot,
+                    ctrl: &ControllerState|
+     -> Result<(), String> {
+        let signals = ctrl.signals(&policy);
+        if jsonl {
+            let record = serde_json::json!({
+                "timestamp_ms": snap.timestamp_ms,
+                "state": ctrl.state,
+                "raw_state": signals.raw_state,
+                "signals": signals,
+                "telemetry": snap,
+            });
+            let line = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+            writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                stdout,
+                "ts={} state={} raw={} kernel={} swap_in={:.1}MiB/s swap_out={:.1}MiB/s decomp={:.1}MiB/s headroom={}",
+                snap.timestamp_ms,
+                ctrl.state,
+                signals.raw_state,
+                snap.raw_pressure_level,
+                signals.swapin_mib_per_s,
+                signals.swapout_mib_per_s,
+                signals.decompress_mib_per_s,
+                signals
+                    .swap_headroom_gib
+                    .map_or_else(|| "n/a".to_string(), |h| format!("{h:.1}GiB")),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        stdout.flush().map_err(|e| e.to_string())
+    };
+
+    emit(&first, &controller)?;
+
+    while !shutdown.load(Ordering::SeqCst) && start.elapsed() < duration {
+        let remaining = duration.saturating_sub(start.elapsed());
+        let sleep_for = interval.min(remaining);
+        if sleep_for.is_zero() {
+            break;
+        }
+        thread::sleep(sleep_for);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let snap = telemetry.sample();
+        controller = step(&controller, &snap, &topology, &policy);
+        emit(&snap, &controller)?;
+    }
+
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -95,15 +214,23 @@ fn main() -> ExitCode {
             interactive_pcore_reserve,
             tick_ms,
         } => {
-            let policy = PolicyConfig {
-                default_heavy_slots: heavy_slots,
-                interactive_pcore_reserve,
-                ..PolicyConfig::default()
+            let mut file_cfg = match Config::load(cli.config.as_deref()) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("resource-gate config error: {err}");
+                    return ExitCode::FAILURE;
+                }
             };
+            file_cfg.apply_cli_overrides(heavy_slots, interactive_pcore_reserve, tick_ms);
+            if let Err(err) = file_cfg.validate() {
+                eprintln!("resource-gate config error: {err}");
+                return ExitCode::FAILURE;
+            }
+
             let config = DaemonConfig {
                 paths,
-                policy,
-                tick_interval: Duration::from_millis(tick_ms.max(100)),
+                policy: file_cfg.to_policy_config(),
+                tick_interval: file_cfg.sampling.tick.max(Duration::from_millis(100)),
                 leak_grace: Duration::from_secs(3),
             };
             match run_daemon_foreground_with_factory(config, |on_pressure_change| {
@@ -162,5 +289,47 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Config { action } => match action {
+            ConfigCommands::PrintDefault => match Config::default().to_yaml_string() {
+                Ok(yaml) => {
+                    print!("{yaml}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("resource-gate config error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            ConfigCommands::Check => match Config::load(cli.config.as_deref()) {
+                Ok(_) => {
+                    println!("config ok");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("resource-gate config check failed: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        Commands::Sample {
+            interval,
+            duration,
+            jsonl,
+        } => {
+            let file_cfg = match Config::load(cli.config.as_deref()) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("resource-gate config error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match run_sample(&file_cfg, &interval, &duration, jsonl) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("resource-gate sample error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

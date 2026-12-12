@@ -1,0 +1,799 @@
+use crate::core::{
+    Band, DecompressBands, HysteresisConfig, HysteresisDurations, LegacyStaticConfig,
+    LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState, QosTier,
+    SamplingConfig, StarvationConfig, SwapHeadroomBands, SwapinBands, SwapoutBands,
+    ThermalPolicyConfig,
+};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Errors returned while loading or validating a YAML configuration file.
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error),
+    Yaml(serde_yaml_ng::Error),
+    Validation(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "failed to read config file: {err}"),
+            Self::Yaml(err) => write!(f, "invalid YAML config: {err}"),
+            Self::Validation(msg) => write!(f, "invalid config: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<std::io::Error> for ConfigError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<serde_yaml_ng::Error> for ConfigError {
+    fn from(value: serde_yaml_ng::Error) -> Self {
+        Self::Yaml(value)
+    }
+}
+
+/// Resolve the default YAML config file path:
+/// `$XDG_CONFIG_HOME/resource-gate/config.yaml`, falling back to `~/.config/resource-gate/config.yaml`.
+pub fn default_config_path() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("resource-gate").join("config.yaml")
+    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(home)
+            .join(".config")
+            .join("resource-gate")
+            .join("config.yaml")
+    } else {
+        PathBuf::from(".config")
+            .join("resource-gate")
+            .join("config.yaml")
+    }
+}
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn default_tick() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn default_rate_window() -> Duration {
+    Duration::from_secs(15)
+}
+
+fn default_warmup() -> Duration {
+    Duration::from_secs(5)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SamplingSection {
+    #[serde(with = "humantime_serde")]
+    pub tick: Duration,
+    #[serde(with = "humantime_serde")]
+    pub rate_window: Duration,
+    #[serde(with = "humantime_serde")]
+    pub warmup: Duration,
+}
+
+impl Default for SamplingSection {
+    fn default() -> Self {
+        Self {
+            tick: default_tick(),
+            rate_window: default_rate_window(),
+            warmup: default_warmup(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KernelLevelSection {
+    pub warning: PressureState,
+    pub critical: PressureState,
+}
+
+impl Default for KernelLevelSection {
+    fn default() -> Self {
+        Self {
+            warning: PressureState::Elevated,
+            critical: PressureState::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BandSpec {
+    pub enter: f64,
+    pub exit: f64,
+}
+
+impl From<BandSpec> for Band {
+    fn from(value: BandSpec) -> Self {
+        Self {
+            enter: value.enter,
+            exit: value.exit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwapinSection {
+    pub elevated: BandSpec,
+    pub pressured: BandSpec,
+    pub critical: BandSpec,
+}
+
+impl Default for SwapinSection {
+    fn default() -> Self {
+        Self {
+            elevated: BandSpec {
+                enter: 4.0,
+                exit: 1.0,
+            },
+            pressured: BandSpec {
+                enter: 32.0,
+                exit: 8.0,
+            },
+            critical: BandSpec {
+                enter: 128.0,
+                exit: 32.0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwapoutSection {
+    pub elevated: BandSpec,
+    pub pressured: BandSpec,
+}
+
+impl Default for SwapoutSection {
+    fn default() -> Self {
+        Self {
+            elevated: BandSpec {
+                enter: 16.0,
+                exit: 4.0,
+            },
+            pressured: BandSpec {
+                enter: 96.0,
+                exit: 24.0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwapHeadroomSection {
+    pub pressured: BandSpec,
+    pub critical: BandSpec,
+}
+
+impl Default for SwapHeadroomSection {
+    fn default() -> Self {
+        Self {
+            pressured: BandSpec {
+                enter: 16.0,
+                exit: 24.0,
+            },
+            critical: BandSpec {
+                enter: 6.0,
+                exit: 10.0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecompressSection {
+    pub elevated: Option<BandSpec>,
+    pub pressured: Option<BandSpec>,
+    pub critical: Option<BandSpec>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyThresholdSpec {
+    pub elevated: f64,
+    pub pressured: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LegacyStaticSection {
+    pub compressor_ratio: Option<LegacyThresholdSpec>,
+    pub swap_used_gib: Option<LegacyThresholdSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemorySection {
+    pub kernel_level: KernelLevelSection,
+    pub swapin_mib_per_s: SwapinSection,
+    pub swapout_mib_per_s: SwapoutSection,
+    pub swap_headroom_gib: SwapHeadroomSection,
+    pub decompress_mib_per_s: Option<DecompressSection>,
+    pub legacy_static: LegacyStaticSection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThermalSection {
+    pub fair: PressureState,
+    pub serious: PressureState,
+    pub critical: PressureState,
+}
+
+impl Default for ThermalSection {
+    fn default() -> Self {
+        Self {
+            fair: PressureState::Elevated,
+            serious: PressureState::Pressured,
+            critical: PressureState::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EscalateDurationsSection {
+    #[serde(with = "humantime_serde")]
+    pub elevated: Duration,
+    #[serde(with = "humantime_serde")]
+    pub pressured: Duration,
+    #[serde(with = "humantime_serde")]
+    pub critical: Duration,
+}
+
+impl Default for EscalateDurationsSection {
+    fn default() -> Self {
+        Self {
+            elevated: Duration::from_secs(3),
+            pressured: Duration::from_secs(5),
+            critical: Duration::from_secs(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelaxDurationsSection {
+    #[serde(with = "humantime_serde")]
+    pub elevated: Duration,
+    #[serde(with = "humantime_serde")]
+    pub pressured: Duration,
+    #[serde(with = "humantime_serde")]
+    pub critical: Duration,
+}
+
+impl Default for RelaxDurationsSection {
+    fn default() -> Self {
+        Self {
+            elevated: Duration::from_secs(30),
+            pressured: Duration::from_secs(60),
+            critical: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HysteresisSection {
+    pub escalate_after: EscalateDurationsSection,
+    pub relax_after: RelaxDurationsSection,
+}
+
+/// Per-state resource budget configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateBudget {
+    #[serde(default)]
+    pub heavy_slots: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobserver_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobserver_tokens: Option<usize>,
+    #[serde(default = "default_background_qos")]
+    pub qos: QosTier,
+}
+
+fn default_background_qos() -> QosTier {
+    QosTier::Background
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetSection {
+    pub interactive_pcore_reserve: usize,
+    pub normal: StateBudget,
+    pub elevated: StateBudget,
+    pub pressured: StateBudget,
+    pub critical: StateBudget,
+}
+
+impl Default for BudgetSection {
+    fn default() -> Self {
+        Self {
+            interactive_pcore_reserve: 2,
+            normal: StateBudget {
+                heavy_slots: 2,
+                jobserver_fraction: Some(1.0),
+                jobserver_tokens: None,
+                qos: QosTier::Utility,
+            },
+            elevated: StateBudget {
+                heavy_slots: 1,
+                jobserver_fraction: Some(0.5),
+                jobserver_tokens: None,
+                qos: QosTier::Background,
+            },
+            pressured: StateBudget {
+                heavy_slots: 0,
+                jobserver_fraction: Some(0.34),
+                jobserver_tokens: None,
+                qos: QosTier::Background,
+            },
+            critical: StateBudget {
+                heavy_slots: 0,
+                jobserver_fraction: None,
+                jobserver_tokens: Some(1),
+                qos: QosTier::Background,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StarvationSection {
+    #[serde(with = "humantime_serde")]
+    pub max_wait: Duration,
+    pub trickle_slots: usize,
+    pub states: Vec<PressureState>,
+}
+
+impl Default for StarvationSection {
+    fn default() -> Self {
+        Self {
+            max_wait: Duration::from_secs(10 * 60),
+            trickle_slots: 1,
+            states: vec![PressureState::Pressured],
+        }
+    }
+}
+
+/// Top-level YAML configuration for `resource-gate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub sampling: SamplingSection,
+    pub memory: MemorySection,
+    pub thermal: ThermalSection,
+    pub hysteresis: HysteresisSection,
+    pub budget: BudgetSection,
+    pub starvation: StarvationSection,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            sampling: SamplingSection::default(),
+            memory: MemorySection::default(),
+            thermal: ThermalSection::default(),
+            hysteresis: HysteresisSection::default(),
+            budget: BudgetSection::default(),
+            starvation: StarvationSection::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Load and validate a YAML configuration file.
+    ///
+    /// - If `path` is `Some(p)`, the file must exist and be valid YAML.
+    /// - If `path` is `None`, loads `$XDG_CONFIG_HOME/resource-gate/config.yaml` (or
+    ///   `~/.config/resource-gate/config.yaml`) if present, otherwise returns `Config::default()`.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        match path {
+            Some(p) => {
+                let raw = fs::read_to_string(p)?;
+                Self::from_yaml_str(&raw)
+            }
+            None => {
+                let default_path = default_config_path();
+                if default_path.exists() {
+                    let raw = fs::read_to_string(&default_path)?;
+                    Self::from_yaml_str(&raw)
+                } else {
+                    Ok(Self::default())
+                }
+            }
+        }
+    }
+
+    /// Parse and validate YAML (including valid JSON, which is a YAML 1.2 subset).
+    pub fn from_yaml_str(raw: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = if raw.trim().is_empty() {
+            Self::default()
+        } else {
+            serde_yaml_ng::from_str(raw)?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Serialize this configuration to YAML.
+    pub fn to_yaml_string(&self) -> Result<String, ConfigError> {
+        Ok(serde_yaml_ng::to_string(self)?)
+    }
+
+    /// Validate schema version, hysteresis band directions, budget fractions, and starvation rules.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::Validation(format!(
+                "unsupported schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+
+        if self.sampling.tick < Duration::from_millis(100) {
+            return Err(ConfigError::Validation(
+                "sampling.tick must be at least 100ms".to_string(),
+            ));
+        }
+
+        // Higher-is-worse bands: exit must be strictly below enter (on the relaxing side).
+        validate_upper_band(
+            "memory.swapin_mib_per_s.elevated",
+            self.memory.swapin_mib_per_s.elevated,
+        )?;
+        validate_upper_band(
+            "memory.swapin_mib_per_s.pressured",
+            self.memory.swapin_mib_per_s.pressured,
+        )?;
+        validate_upper_band(
+            "memory.swapin_mib_per_s.critical",
+            self.memory.swapin_mib_per_s.critical,
+        )?;
+        if self.memory.swapin_mib_per_s.elevated.enter
+            > self.memory.swapin_mib_per_s.pressured.enter
+            || self.memory.swapin_mib_per_s.pressured.enter
+                > self.memory.swapin_mib_per_s.critical.enter
+        {
+            return Err(ConfigError::Validation(
+                "memory.swapin_mib_per_s enter thresholds must satisfy elevated <= pressured <= critical"
+                    .to_string(),
+            ));
+        }
+
+        validate_upper_band(
+            "memory.swapout_mib_per_s.elevated",
+            self.memory.swapout_mib_per_s.elevated,
+        )?;
+        validate_upper_band(
+            "memory.swapout_mib_per_s.pressured",
+            self.memory.swapout_mib_per_s.pressured,
+        )?;
+        if self.memory.swapout_mib_per_s.elevated.enter
+            > self.memory.swapout_mib_per_s.pressured.enter
+        {
+            return Err(ConfigError::Validation(
+                "memory.swapout_mib_per_s enter thresholds must satisfy elevated <= pressured"
+                    .to_string(),
+            ));
+        }
+
+        // Lower-is-worse bands (swap headroom): exit must be strictly above enter.
+        validate_lower_band(
+            "memory.swap_headroom_gib.pressured",
+            self.memory.swap_headroom_gib.pressured,
+        )?;
+        validate_lower_band(
+            "memory.swap_headroom_gib.critical",
+            self.memory.swap_headroom_gib.critical,
+        )?;
+        if self.memory.swap_headroom_gib.critical.enter
+            > self.memory.swap_headroom_gib.pressured.enter
+        {
+            return Err(ConfigError::Validation(
+                "memory.swap_headroom_gib enter thresholds must satisfy critical <= pressured"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(decomp) = self.memory.decompress_mib_per_s {
+            if let Some(b) = decomp.elevated {
+                validate_upper_band("memory.decompress_mib_per_s.elevated", b)?;
+            }
+            if let Some(b) = decomp.pressured {
+                validate_upper_band("memory.decompress_mib_per_s.pressured", b)?;
+            }
+            if let Some(b) = decomp.critical {
+                validate_upper_band("memory.decompress_mib_per_s.critical", b)?;
+            }
+        }
+
+        if let Some(comp) = self.memory.legacy_static.compressor_ratio {
+            if comp.elevated < 0.0 || comp.elevated > comp.pressured {
+                return Err(ConfigError::Validation(
+                    "memory.legacy_static.compressor_ratio must satisfy 0 <= elevated <= pressured"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(swap) = self.memory.legacy_static.swap_used_gib {
+            if swap.elevated < 0.0 || swap.elevated > swap.pressured {
+                return Err(ConfigError::Validation(
+                    "memory.legacy_static.swap_used_gib must satisfy 0 <= elevated <= pressured"
+                        .to_string(),
+                ));
+            }
+        }
+
+        validate_state_budget("budget.normal", self.budget.normal)?;
+        validate_state_budget("budget.elevated", self.budget.elevated)?;
+        validate_state_budget("budget.pressured", self.budget.pressured)?;
+        validate_state_budget("budget.critical", self.budget.critical)?;
+
+        if self.starvation.states.contains(&PressureState::Critical) {
+            return Err(ConfigError::Validation(
+                "starvation.states must not include critical".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Apply explicit command-line flag overrides on top of YAML config values.
+    pub fn apply_cli_overrides(
+        &mut self,
+        heavy_slots: Option<usize>,
+        interactive_pcore_reserve: Option<usize>,
+        tick_ms: Option<u64>,
+    ) {
+        if let Some(slots) = heavy_slots {
+            self.budget.normal.heavy_slots = slots;
+        }
+        if let Some(reserve) = interactive_pcore_reserve {
+            self.budget.interactive_pcore_reserve = reserve;
+        }
+        if let Some(ms) = tick_ms {
+            self.sampling.tick = Duration::from_millis(ms.max(100));
+        }
+    }
+
+    /// Convert into the runtime `PolicyConfig` consumed by the controller and daemon.
+    pub fn to_policy_config(&self) -> PolicyConfig {
+        PolicyConfig {
+            default_heavy_slots: self.budget.normal.heavy_slots,
+            interactive_pcore_reserve: self.budget.interactive_pcore_reserve,
+            sampling: SamplingConfig {
+                rate_window_ms: self.sampling.rate_window.as_millis() as u64,
+                warmup_ms: self.sampling.warmup.as_millis() as u64,
+            },
+            memory: MemoryPolicyConfig {
+                kernel_warning_state: self.memory.kernel_level.warning,
+                kernel_critical_state: self.memory.kernel_level.critical,
+                swapin_mib_per_s: SwapinBands {
+                    elevated: self.memory.swapin_mib_per_s.elevated.into(),
+                    pressured: self.memory.swapin_mib_per_s.pressured.into(),
+                    critical: self.memory.swapin_mib_per_s.critical.into(),
+                },
+                swapout_mib_per_s: SwapoutBands {
+                    elevated: self.memory.swapout_mib_per_s.elevated.into(),
+                    pressured: self.memory.swapout_mib_per_s.pressured.into(),
+                },
+                swap_headroom_gib: SwapHeadroomBands {
+                    pressured: self.memory.swap_headroom_gib.pressured.into(),
+                    critical: self.memory.swap_headroom_gib.critical.into(),
+                },
+                decompress_mib_per_s: self.memory.decompress_mib_per_s.map(|d| DecompressBands {
+                    elevated: d.elevated.map(Into::into),
+                    pressured: d.pressured.map(Into::into),
+                    critical: d.critical.map(Into::into),
+                }),
+                legacy_static: LegacyStaticConfig {
+                    compressor_ratio: self.memory.legacy_static.compressor_ratio.map(|t| {
+                        LegacyStaticThresholds {
+                            elevated: t.elevated,
+                            pressured: t.pressured,
+                        }
+                    }),
+                    swap_used_gib: self.memory.legacy_static.swap_used_gib.map(|t| {
+                        LegacyStaticThresholds {
+                            elevated: t.elevated,
+                            pressured: t.pressured,
+                        }
+                    }),
+                },
+            },
+            thermal: ThermalPolicyConfig {
+                fair: self.thermal.fair,
+                serious: self.thermal.serious,
+                critical: self.thermal.critical,
+            },
+            hysteresis: HysteresisConfig {
+                escalate_after: HysteresisDurations {
+                    elevated_ms: self.hysteresis.escalate_after.elevated.as_millis() as u64,
+                    pressured_ms: self.hysteresis.escalate_after.pressured.as_millis() as u64,
+                    critical_ms: self.hysteresis.escalate_after.critical.as_millis() as u64,
+                },
+                relax_after: HysteresisDurations {
+                    elevated_ms: self.hysteresis.relax_after.elevated.as_millis() as u64,
+                    pressured_ms: self.hysteresis.relax_after.pressured.as_millis() as u64,
+                    critical_ms: self.hysteresis.relax_after.critical.as_millis() as u64,
+                },
+            },
+            starvation: StarvationConfig {
+                max_wait_ms: self.starvation.max_wait.as_millis() as u64,
+                trickle_slots: self.starvation.trickle_slots,
+                allow_in_pressured: self.starvation.states.contains(&PressureState::Pressured),
+            },
+        }
+    }
+}
+
+fn validate_upper_band(name: &str, band: BandSpec) -> Result<(), ConfigError> {
+    if !band.enter.is_finite()
+        || !band.exit.is_finite()
+        || band.exit < 0.0
+        || band.exit >= band.enter
+    {
+        return Err(ConfigError::Validation(format!(
+            "{name}: exit ({}) must be >= 0 and strictly less than enter ({})",
+            band.exit, band.enter
+        )));
+    }
+    Ok(())
+}
+
+fn validate_lower_band(name: &str, band: BandSpec) -> Result<(), ConfigError> {
+    if !band.enter.is_finite()
+        || !band.exit.is_finite()
+        || band.enter < 0.0
+        || band.exit <= band.enter
+    {
+        return Err(ConfigError::Validation(format!(
+            "{name}: exit ({}) must be strictly greater than enter ({})",
+            band.exit, band.enter
+        )));
+    }
+    Ok(())
+}
+
+fn validate_state_budget(name: &str, budget: StateBudget) -> Result<(), ConfigError> {
+    if let Some(frac) = budget.jobserver_fraction {
+        if !frac.is_finite() || frac <= 0.0 || frac > 1.0 {
+            return Err(ConfigError::Validation(format!(
+                "{name}.jobserver_fraction ({frac}) must be in (0.0, 1.0]"
+            )));
+        }
+    }
+    if let Some(tokens) = budget.jobserver_tokens {
+        if tokens == 0 {
+            return Err(ConfigError::Validation(format!(
+                "{name}.jobserver_tokens must be >= 1"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_rejects_unknown_keys_and_inverted_bands() {
+        let unknown_top = "unknown_key: true\n";
+        assert!(Config::from_yaml_str(unknown_top).is_err());
+
+        let unknown_nested = "memory:\n  bogus_threshold: 42\n";
+        assert!(Config::from_yaml_str(unknown_nested).is_err());
+
+        // Inverted higher-is-worse band (exit >= enter):
+        let inverted_swapin = r#"
+memory:
+  swapin_mib_per_s:
+    pressured: { enter: 16, exit: 32 }
+"#;
+        assert!(Config::from_yaml_str(inverted_swapin).is_err());
+
+        // Inverted lower-is-worse band (headroom exit <= enter):
+        let inverted_headroom = r#"
+memory:
+  swap_headroom_gib:
+    pressured: { enter: 24, exit: 16 }
+"#;
+        assert!(Config::from_yaml_str(inverted_headroom).is_err());
+
+        // Starvation trickle in critical is forbidden:
+        let critical_trickle = r#"
+starvation:
+  states: [pressured, critical]
+"#;
+        assert!(Config::from_yaml_str(critical_trickle).is_err());
+    }
+
+    #[test]
+    fn config_json_is_valid_yaml() {
+        let json = r#"{
+  "schema_version": 1,
+  "sampling": { "tick": "2s", "rate_window": "20s", "warmup": "10s" },
+  "budget": { "interactive_pcore_reserve": 3 },
+  "starvation": { "max_wait": "15m", "trickle_slots": 1, "states": ["pressured"] }
+}"#;
+        let cfg = Config::from_yaml_str(json).expect("valid JSON should parse as YAML 1.2");
+        assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
+        assert_eq!(cfg.sampling.rate_window, Duration::from_secs(20));
+        assert_eq!(cfg.sampling.warmup, Duration::from_secs(10));
+        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.starvation.max_wait, Duration::from_secs(15 * 60));
+    }
+
+    #[test]
+    fn cli_overrides_take_precedence_over_yaml() {
+        let yaml = r#"
+sampling:
+  tick: 2s
+budget:
+  interactive_pcore_reserve: 3
+  normal:
+    heavy_slots: 4
+    jobserver_fraction: 1.0
+    qos: utility
+"#;
+        let mut cfg = Config::from_yaml_str(yaml).unwrap();
+        assert_eq!(cfg.budget.normal.heavy_slots, 4);
+        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
+
+        // Unset CLI options preserve YAML values:
+        cfg.apply_cli_overrides(None, None, None);
+        assert_eq!(cfg.budget.normal.heavy_slots, 4);
+        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
+
+        // Explicit CLI options override YAML values:
+        cfg.apply_cli_overrides(Some(1), Some(4), Some(500));
+        assert_eq!(cfg.budget.normal.heavy_slots, 1);
+        assert_eq!(cfg.budget.interactive_pcore_reserve, 4);
+        assert_eq!(cfg.sampling.tick, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn config_print_default_round_trips() {
+        let default_cfg = Config::default();
+        let yaml = default_cfg
+            .to_yaml_string()
+            .expect("default config should serialize to YAML");
+        let parsed = Config::from_yaml_str(&yaml).expect("printed default YAML should round-trip");
+        assert_eq!(parsed, default_cfg);
+
+        // Empty YAML document also yields Config::default().
+        let empty = Config::from_yaml_str("{}\n").expect("empty mapping should use defaults");
+        assert_eq!(empty, default_cfg);
+    }
+}
