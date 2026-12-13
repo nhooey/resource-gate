@@ -10,6 +10,12 @@
     };
     systems.url = "github:nix-systems/default";
 
+    cli-plugins = {
+      url = "github:nhooey/cli-plugins";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+      inputs.systems.follows = "systems";
+    };
     crane.url = "github:ipetkov/crane";
     devshell = {
       url = "github:numtide/devshell";
@@ -27,6 +33,7 @@
       nixpkgs,
       flake-parts,
       systems,
+      cli-plugins,
       crane,
       devshell,
       treefmt-nix,
@@ -52,35 +59,22 @@
         }:
         let
           craneLib = crane.mkLib pkgs;
-          src = lib.fileset.toSource {
+          craneChecks = cli-plugins.lib.mkCraneChecks {
+            inherit pkgs lib craneLib;
             root = ./.;
-            fileset = lib.fileset.unions [
-              (craneLib.fileset.commonCargoSources ./.)
-              ./tests/fixtures
-            ];
-          };
-
-          commonArgs = {
-            inherit src;
-            strictDeps = true;
-            buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-              pkgs.libiconv
-            ];
-            LIBCLANG_PATH = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages.libclang.lib}/lib";
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-          withArtifacts = commonArgs // {
-            inherit cargoArtifacts;
-          };
-
-          resource-gate = craneLib.buildPackage (
-            withArtifacts
-            // {
-              doCheck = false;
+            pname = "resource-gate";
+            extraFilesets = [ ./tests/fixtures ];
+            extraEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            };
+            nextestArgs = "--no-fail-fast";
+            includeBuildCheck = false;
+            extraPackageArgs = {
               meta.mainProgram = "resource-gate";
-            }
-          );
+            };
+          };
+
+          resource-gate = craneChecks.package;
         in
         {
           packages = {
@@ -88,22 +82,8 @@
             default = resource-gate;
           };
 
-          checks = {
+          checks = craneChecks.checks // {
             inherit resource-gate;
-
-            resource-gate-clippy = craneLib.cargoClippy (
-              withArtifacts
-              // {
-                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              }
-            );
-
-            resource-gate-nextest = craneLib.cargoNextest (
-              withArtifacts
-              // {
-                cargoNextestExtraArgs = "--no-fail-fast";
-              }
-            );
 
             nix-modules-eval =
               let
