@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 use resource_gate::maintenance::{
-    IR_SCHEMA_VERSION, MaintenanceConfig, QueueTicket, ResourceGateExecutor, available_disk_gib,
-    compute_status, drain_due_work, enqueue_ticket, format_drain_report, format_maintenance_status,
-    now_secs,
+    IR_SCHEMA_VERSION, InsideGateExecutor, MaintenanceConfig, QueueTicket, ResourceGateExecutor,
+    available_disk_gib, compute_status, drain_due_work, enqueue_ticket, format_drain_report,
+    format_maintenance_status, now_secs,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +25,10 @@ struct Cli {
     /// Override resource-gate daemon Unix socket path.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+
+    /// Override resource-gate daemon atomic JSON status file path.
+    #[arg(long, global = true)]
+    status_file: Option<PathBuf>,
 
     /// Override path to the resource-gate executable.
     #[arg(long, global = true)]
@@ -58,6 +62,11 @@ enum Commands {
         /// Print the ordered execution plan without running commands or mutating state.
         #[arg(long)]
         dry_run: bool,
+
+        /// Re-check idle admission via daemon status.json instead of acquiring a nested idle lease
+        /// (used when invoked inside an outer `resource-gate run --class idle --try`).
+        #[arg(long)]
+        inside_gate: bool,
 
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -102,6 +111,9 @@ fn load_effective_config(cli: &Cli) -> Result<MaintenanceConfig, String> {
     let mut cfg = MaintenanceConfig::load(cli.config.as_deref()).map_err(|e| e.to_string())?;
     if let Some(ref sock) = cli.socket {
         cfg.gate.socket = Some(sock.clone());
+    }
+    if let Some(ref status) = cli.status_file {
+        cfg.gate.status_file = Some(status.clone());
     }
     if let Some(ref bin) = cli.resource_gate_bin {
         cfg.gate.resource_gate_bin = bin.clone();
@@ -171,7 +183,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Drain { dry_run, json } => {
+        Commands::Drain {
+            dry_run,
+            inside_gate,
+            json,
+        } => {
             let cfg = match load_effective_config(&cli) {
                 Ok(c) => c,
                 Err(err) => {
@@ -181,17 +197,28 @@ fn main() -> ExitCode {
             };
             let state_dir = cfg.resolve_state_dir(cli.state_dir.as_deref());
             let free_gib = available_disk_gib(&cfg.disk_check_path);
-            let mut executor = ResourceGateExecutor;
-            match drain_due_work(
-                &cfg,
-                &state_dir,
-                free_gib,
-                now_secs(),
-                *dry_run,
-                &mut executor,
-            )
-            .and_then(|rep| format_drain_report(&rep, *json))
-            {
+            let drain_res = if *inside_gate {
+                let mut executor = InsideGateExecutor;
+                drain_due_work(
+                    &cfg,
+                    &state_dir,
+                    free_gib,
+                    now_secs(),
+                    *dry_run,
+                    &mut executor,
+                )
+            } else {
+                let mut executor = ResourceGateExecutor;
+                drain_due_work(
+                    &cfg,
+                    &state_dir,
+                    free_gib,
+                    now_secs(),
+                    *dry_run,
+                    &mut executor,
+                )
+            };
+            match drain_res.and_then(|rep| format_drain_report(&rep, *json)) {
                 Ok(out) => {
                     println!("{out}");
                     ExitCode::SUCCESS

@@ -1,4 +1,7 @@
-use crate::client::EX_TEMPFAIL;
+use crate::client::{DaemonStatusRead, EX_TEMPFAIL, read_status};
+use crate::core::{IdleAdmissionRequest, evaluate_idle_admission};
+use crate::idle::IdleTelemetrySnapshot;
+use crate::paths::GatePaths;
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -100,6 +103,12 @@ pub struct GateSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
     #[serde(
+        default,
+        alias = "status-file",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_file: Option<PathBuf>,
+    #[serde(
         default = "default_min_human_idle",
         alias = "min-human-idle",
         with = "humantime_serde"
@@ -118,6 +127,7 @@ impl Default for GateSettings {
         Self {
             resource_gate_bin: default_resource_gate_bin(),
             socket: None,
+            status_file: None,
             min_human_idle: default_min_human_idle(),
             require_ac: false,
             headless_is_idle: true,
@@ -867,46 +877,108 @@ impl IdleTaskExecutor for ResourceGateExecutor {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
 
-        let mut child = cmd.spawn()?;
-        let start = Instant::now();
+        run_command_with_timeout(cmd, item.timeout, true)
+    }
+}
 
-        let status = match item.timeout {
-            None => child.wait()?,
-            Some(limit) => loop {
-                if let Some(st) = child.try_wait()? {
-                    break st;
-                }
-                if start.elapsed() >= limit {
-                    let pid = Pid::from_raw(child.id() as i32);
-                    let _ = kill(pid, Signal::SIGTERM);
-                    let grace = Instant::now();
-                    let exited = loop {
-                        if let Some(st) = child.try_wait()? {
-                            break Some(st);
-                        }
-                        if grace.elapsed() >= Duration::from_secs(2) {
-                            break None;
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    };
-                    if exited.is_none() {
-                        let _ = kill(pid, Signal::SIGKILL);
-                        let _ = child.wait();
-                    }
-                    return Ok(GateRunOutcome::TimedOut);
-                }
-                thread::sleep(Duration::from_millis(20));
-            },
+/// Executor used when `idle-maintenance drain --inside-gate` is already running inside an outer
+/// `resource-gate run --class idle --try` single-flight lease. Re-checks the daemon's atomic
+/// status snapshot before every task (without deadlocking on its own outer idle lease) and runs
+/// the task command directly under the inherited QoS/throttling.
+pub struct InsideGateExecutor;
+
+impl IdleTaskExecutor for InsideGateExecutor {
+    fn run_gated(
+        &mut self,
+        gate: &GateSettings,
+        item: &PlannedWorkItem,
+    ) -> io::Result<GateRunOutcome> {
+        let paths = GatePaths::resolve(gate.socket.clone(), gate.status_file.clone(), None);
+        let DaemonStatusRead::Online(snapshot) = read_status(&paths) else {
+            return Ok(GateRunOutcome::DeniedBusy);
         };
-
-        let code = status.code().unwrap_or(1);
-        if code == EX_TEMPFAIL {
-            Ok(GateRunOutcome::DeniedBusy)
-        } else if code == 0 {
-            Ok(GateRunOutcome::Succeeded)
-        } else {
-            Ok(GateRunOutcome::Failed(code))
+        if snapshot.admission_blocked_reason.is_some() {
+            return Ok(GateRunOutcome::DeniedBusy);
         }
+        let idle_snap = IdleTelemetrySnapshot {
+            human_idle: snapshot.idle.human_idle,
+            power_source: snapshot.idle.power_source,
+        };
+        let idle_req = IdleAdmissionRequest {
+            min_human_idle_ms: gate.min_human_idle.as_millis().min(u64::MAX as u128) as u64,
+            require_ac: gate.require_ac,
+            headless_is_idle: gate.headless_is_idle,
+        };
+        if evaluate_idle_admission(
+            snapshot.pressure.state,
+            None,
+            snapshot.heavy_slots.active,
+            None,
+            &idle_snap,
+            &idle_req,
+        )
+        .is_err()
+        {
+            return Ok(GateRunOutcome::DeniedBusy);
+        }
+
+        let mut cmd = Command::new(&item.command[0]);
+        cmd.args(&item.command[1..]);
+        if let Some(ref dir) = item.working_dir {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        run_command_with_timeout(cmd, item.timeout, false)
+    }
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Option<Duration>,
+    interpret_tempfail_as_busy: bool,
+) -> io::Result<GateRunOutcome> {
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+
+    let status = match timeout {
+        None => child.wait()?,
+        Some(limit) => loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if start.elapsed() >= limit {
+                let pid = Pid::from_raw(child.id() as i32);
+                let _ = kill(pid, Signal::SIGTERM);
+                let grace = Instant::now();
+                let exited = loop {
+                    if let Some(st) = child.try_wait()? {
+                        break Some(st);
+                    }
+                    if grace.elapsed() >= Duration::from_secs(2) {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                };
+                if exited.is_none() {
+                    let _ = kill(pid, Signal::SIGKILL);
+                    let _ = child.wait();
+                }
+                return Ok(GateRunOutcome::TimedOut);
+            }
+            thread::sleep(Duration::from_millis(20));
+        },
+    };
+
+    let code = status.code().unwrap_or(1);
+    if interpret_tempfail_as_busy && code == EX_TEMPFAIL {
+        Ok(GateRunOutcome::DeniedBusy)
+    } else if code == 0 {
+        Ok(GateRunOutcome::Succeeded)
+    } else {
+        Ok(GateRunOutcome::Failed(code))
     }
 }
 
