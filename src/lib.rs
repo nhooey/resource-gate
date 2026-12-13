@@ -4,6 +4,7 @@ pub mod core;
 pub mod daemon;
 pub mod idle;
 pub mod jobserver;
+pub mod maintenance;
 pub mod paths;
 pub mod protocol;
 pub mod telemetry;

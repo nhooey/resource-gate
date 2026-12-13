@@ -71,10 +71,19 @@
           };
 
           resource-gate = craneChecks.package;
+          idle-maintenance =
+            pkgs.runCommand "idle-maintenance"
+              {
+                meta.mainProgram = "idle-maintenance";
+              }
+              ''
+                mkdir -p $out/bin
+                ln -s ${resource-gate}/bin/idle-maintenance $out/bin/idle-maintenance
+              '';
         in
         {
           packages = {
-            inherit resource-gate;
+            inherit resource-gate idle-maintenance;
             default = resource-gate;
           };
         };

@@ -1,0 +1,22 @@
+schema_version: 1
+disk_check_path: /
+gate:
+  min_human_idle: 10m
+  require_ac: true
+  headless_is_idle: true
+  no_taskpolicy: true
+tasks:
+  - id: first-step
+    priority: 10
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - touch "$MAINTENANCE_STEP1_MARKER"; while [ ! -f "$MAINTENANCE_PROCEED_FILE" ]; do sleep 0.02; done; echo first-step >> "$MAINTENANCE_TEST_LOG"
+  - id: second-step
+    priority: 20
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - echo second-step >> "$MAINTENANCE_TEST_LOG"

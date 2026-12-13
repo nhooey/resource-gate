@@ -23,10 +23,11 @@
         inherit (inputs) cli-plugins;
       };
       resource-gate = self.packages.${system}.resource-gate;
+      idle-maintenance = self.packages.${system}.idle-maintenance;
     in
     {
       checks = craneChecks.checks // {
-        inherit resource-gate;
+        inherit resource-gate idle-maintenance;
 
         nix-modules-eval =
           let

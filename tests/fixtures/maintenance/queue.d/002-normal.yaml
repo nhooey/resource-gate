@@ -1,0 +1,8 @@
+schema_version: 1
+id: normal-ticket
+priority: 25
+created_at_secs: 1700000002
+command:
+  - /bin/sh
+  - -c
+  - echo normal-ticket

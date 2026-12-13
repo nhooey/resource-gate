@@ -1,0 +1,29 @@
+schema_version: 1
+disk_check_path: /
+gate:
+  min_human_idle: 10m
+  require_ac: true
+  headless_is_idle: true
+  no_taskpolicy: true
+tasks:
+  - id: step-two
+    priority: 20
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - echo step-two >> "$MAINTENANCE_TEST_LOG"
+  - id: step-one
+    priority: 10
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - echo step-one >> "$MAINTENANCE_TEST_LOG"
+  - id: step-three
+    priority: 30
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - echo step-three >> "$MAINTENANCE_TEST_LOG"
