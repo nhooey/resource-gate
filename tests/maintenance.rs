@@ -361,3 +361,86 @@ fn cli_drain_halts_mid_pass_when_human_returns_between_tasks() {
 
     daemon.stop().unwrap();
 }
+
+#[test]
+fn outer_resource_gate_idle_invokes_idle_maintenance_drain_inside_gate() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let log_file = tmp.path().join("outer.log");
+    let paths = GatePaths {
+        socket_path: tmp.path().join("daemon.sock"),
+        status_file: tmp.path().join("status.json"),
+        jobserver_fifo: tmp.path().join("jobserver.fifo"),
+    };
+    let idle_telemetry = Arc::new(MockIdleTelemetry::idle(15 * 60 * 1_000, PowerSource::Ac));
+    let daemon = spawn_daemon_with_idle_telemetry(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy: fast_policy(),
+            tick_interval: Duration::from_millis(25),
+            leak_grace: Duration::from_millis(120),
+        },
+        Arc::new(NominalTelemetry),
+        idle_telemetry,
+    )
+    .expect("start test daemon");
+
+    let config_path = fixtures_dir().join("drain-tasks.yaml");
+    let maint_bin = env!("CARGO_BIN_EXE_idle-maintenance");
+    let gate_bin = env!("CARGO_BIN_EXE_resource-gate");
+
+    let out = Command::new(gate_bin)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "run",
+            "--class",
+            "idle",
+            "--try",
+            "--skip-exit-zero",
+            "--min-human-idle",
+            "10m",
+            "--require-ac",
+            "--no-taskpolicy",
+            "--",
+            maint_bin,
+            "--config",
+            config_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "drain",
+            "--inside-gate",
+            "--json",
+        ])
+        .env("MAINTENANCE_TEST_LOG", &log_file)
+        .output()
+        .expect("run outer resource-gate -> idle-maintenance drain --inside-gate");
+    assert!(
+        out.status.success(),
+        "outer idle drain failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: DrainReport = serde_json::from_slice(&out.stdout).expect("valid drain JSON");
+    assert!(!report.halted_busy);
+    assert_eq!(report.results.len(), 3);
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|r| r.outcome == DrainItemOutcome::Succeeded)
+    );
+    let lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(lines, vec!["step-one", "step-two", "step-three"]);
+
+    daemon.stop().unwrap();
+}
