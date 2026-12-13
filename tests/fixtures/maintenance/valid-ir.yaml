@@ -1,0 +1,36 @@
+schema_version: 1
+disk_check_path: /
+low_disk_threshold_gib: 50
+gate:
+  min_human_idle: 10m
+  require_ac: true
+  headless_is_idle: true
+  no_taskpolicy: true
+tasks:
+  - id: gamma
+    priority: 30
+    min_interval: 48h
+    low_disk_interval: 4h
+    low_disk_threshold_gib: 25
+    command:
+      - /bin/sh
+      - -c
+      - echo gamma
+  - id: alpha
+    priority: 10
+    min_interval: 24h
+    low_disk_interval: 2h
+    timeout: 5m
+    working_dir: /tmp
+    description: First maintenance pass
+    command:
+      - /bin/sh
+      - -c
+      - echo alpha
+  - id: beta
+    priority: 20
+    min_interval: 6h
+    command:
+      - /bin/sh
+      - -c
+      - echo beta

@@ -1,0 +1,16 @@
+schema_version: 1
+tasks:
+  - id: dup-task
+    priority: 10
+    min_interval: 1h
+    command:
+      - /bin/sh
+      - -c
+      - echo one
+  - id: dup-task
+    priority: 20
+    min_interval: 2h
+    command:
+      - /bin/sh
+      - -c
+      - echo two
