@@ -646,3 +646,105 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
         "expected fallback warning on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn cli_config_show_check_and_print_default() {
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+
+    // 1. config print-default round-trips to Config::default().
+    let print_out = Command::new(bin)
+        .args(["config", "print-default"])
+        .output()
+        .expect("run config print-default");
+    assert!(
+        print_out.status.success(),
+        "print-default failed: {}",
+        String::from_utf8_lossy(&print_out.stderr)
+    );
+    let default_yaml = String::from_utf8(print_out.stdout).unwrap();
+    let parsed_default =
+        resource_gate::config::Config::from_yaml_str(&default_yaml).expect("valid default YAML");
+    assert_eq!(parsed_default, resource_gate::config::Config::default());
+
+    // 2. config check --config <valid> succeeds.
+    let valid_path = fixtures.join("valid.yaml");
+    let check_ok = Command::new(bin)
+        .args(["config", "check", "--config", valid_path.to_str().unwrap()])
+        .output()
+        .expect("run config check on valid file");
+    assert!(
+        check_ok.status.success(),
+        "config check failed: {}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&check_ok.stdout).trim(),
+        "config ok"
+    );
+
+    // 3. config check --config <invalid> rejects unknown keys.
+    let invalid_path = fixtures.join("invalid-unknown-section.yaml");
+    let check_err = Command::new(bin)
+        .args([
+            "config",
+            "check",
+            "--config",
+            invalid_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run config check on invalid file");
+    assert!(!check_err.status.success());
+
+    // 4. config show --config <valid> merges file + RESOURCE_GATE__* env as lean YAML.
+    let show_out = Command::new(bin)
+        .args(["config", "show", "--config", valid_path.to_str().unwrap()])
+        .env("RESOURCE_GATE__SAMPLING__TICK", "3s")
+        .env("RESOURCE_GATE__STARVATION__MAX_WAIT", "12m")
+        .output()
+        .expect("run config show");
+    assert!(
+        show_out.status.success(),
+        "config show failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let shown_yaml = String::from_utf8(show_out.stdout).unwrap();
+    assert!(
+        !shown_yaml.contains("# "),
+        "config show should emit lean YAML without provenance comments: {shown_yaml}"
+    );
+    let parsed_shown =
+        resource_gate::config::Config::from_yaml_str(&shown_yaml).expect("valid shown YAML");
+    assert_eq!(parsed_shown.sampling.tick, Duration::from_secs(3));
+    assert_eq!(parsed_shown.memory.swapin_mib_per_s.elevated.enter, 6.0);
+    assert_eq!(parsed_shown.memory.swapin_mib_per_s.elevated.exit, 2.0);
+    assert_eq!(
+        parsed_shown.starvation.max_wait,
+        Duration::from_secs(12 * 60)
+    );
+
+    // 5. config show without --config discovers $XDG_CONFIG_HOME/resource-gate/config.yaml.
+    let xdg_dir = tmp.path().join("xdg");
+    let xdg_app_dir = xdg_dir.join("resource-gate");
+    fs::create_dir_all(&xdg_app_dir).unwrap();
+    fs::copy(
+        fixtures.join("xdg-warmup.yaml"),
+        xdg_app_dir.join("config.yaml"),
+    )
+    .unwrap();
+    let xdg_show = Command::new(bin)
+        .args(["config", "show"])
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .output()
+        .expect("run config show with XDG_CONFIG_HOME");
+    assert!(
+        xdg_show.status.success(),
+        "XDG config show failed: {}",
+        String::from_utf8_lossy(&xdg_show.stderr)
+    );
+    let parsed_xdg =
+        resource_gate::config::Config::from_yaml_str(&String::from_utf8(xdg_show.stdout).unwrap())
+            .expect("valid XDG shown YAML");
+    assert_eq!(parsed_xdg.sampling.warmup, Duration::from_secs(9));
+}

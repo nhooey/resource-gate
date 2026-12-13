@@ -54,7 +54,10 @@
           craneLib = crane.mkLib pkgs;
           src = lib.fileset.toSource {
             root = ./.;
-            fileset = craneLib.fileset.commonCargoSources ./.;
+            fileset = lib.fileset.unions [
+              (craneLib.fileset.commonCargoSources ./.)
+              ./tests/fixtures
+            ];
           };
 
           commonArgs = {

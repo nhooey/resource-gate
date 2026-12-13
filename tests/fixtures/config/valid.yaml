@@ -1,0 +1,7 @@
+sampling:
+  tick: 2s
+memory:
+  swapin_mib_per_s:
+    elevated:
+      enter: 6
+      exit: 2

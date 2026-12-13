@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
 humantime = "2"
 humantime-serde = "1"
 libc = "0.2"

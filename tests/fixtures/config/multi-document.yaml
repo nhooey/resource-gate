@@ -1,0 +1,6 @@
+---
+sampling:
+  tick: 1s
+---
+sampling:
+  tick: 2s
