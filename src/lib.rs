@@ -2,6 +2,7 @@ pub mod client;
 pub mod config;
 pub mod core;
 pub mod daemon;
+pub mod idle;
 pub mod jobserver;
 pub mod paths;
 pub mod protocol;
