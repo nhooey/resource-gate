@@ -2,6 +2,7 @@ use crate::core::{
     HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, QosTier,
     QueuedRequest, TelemetrySnapshot, ThermalState,
 };
+use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_SCHEMA_VERSION: u32 = 2;
@@ -13,6 +14,13 @@ pub enum ClientRequest {
     Acquire {
         pid: u32,
         command: String,
+    },
+    TryAcquireIdle {
+        pid: u32,
+        command: String,
+        min_human_idle_ms: u64,
+        require_ac: bool,
+        headless_is_idle: bool,
     },
     SetCap {
         heavy_slots: Option<usize>,
@@ -40,6 +48,9 @@ pub enum ServerMessage {
         qos: QosTier,
         active_slots: usize,
         slot_limit: usize,
+    },
+    Denied {
+        reason: String,
     },
     CapUpdated {
         heavy_slot_limit: usize,
@@ -83,6 +94,24 @@ pub struct PressureStatus {
     pub signals: PressureSignals,
 }
 
+/// Human-idle telemetry and single-flight idle-class lease summary embedded in `status.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleStatus {
+    pub human_idle: HumanIdleReading,
+    pub power_source: PowerSource,
+    pub active_lease: Option<Holder>,
+}
+
+impl Default for IdleStatus {
+    fn default() -> Self {
+        Self {
+            human_idle: HumanIdleReading::Unavailable,
+            power_source: PowerSource::Unknown,
+            active_lease: None,
+        }
+    }
+}
+
 /// Atomic JSON status snapshot written by `resource-gate daemon` and consumed by
 /// `agentree-statusline` and `resource-gate status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +125,8 @@ pub struct StatusSnapshot {
     pub heavy_slots: HeavySlotsStatus,
     pub jobserver: JobserverStatus,
     pub pressure: PressureStatus,
+    #[serde(default)]
+    pub idle: IdleStatus,
     pub telemetry: TelemetrySnapshot,
     pub topology: HardwareTopology,
     pub recommended_qos: QosTier,

@@ -1,12 +1,13 @@
 use crate::core::{
-    CapOverride, ControllerState, GateEvent, GateState, PolicyConfig, QueuedRequest,
-    ResourceBudget, TelemetrySnapshot, compute_budget, step,
+    CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, PolicyConfig,
+    QueuedRequest, ResourceBudget, TelemetrySnapshot, compute_budget, step,
 };
+use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
 use crate::paths::GatePaths;
 use crate::protocol::{
-    ClientRequest, HeavySlotsStatus, PressureStatus, STATUS_SCHEMA_VERSION, ServerMessage,
-    StatusSnapshot,
+    ClientRequest, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
+    ServerMessage, StatusSnapshot,
 };
 use crate::telemetry::{TelemetrySource, now_ms};
 use std::collections::HashMap;
@@ -26,6 +27,13 @@ enum DaemonCommand {
         client_id: u64,
         pid: u32,
         command: String,
+        reply: Sender<ServerMessage>,
+    },
+    TryAcquireIdle {
+        client_id: u64,
+        pid: u32,
+        command: String,
+        idle_req: IdleAdmissionRequest,
         reply: Sender<ServerMessage>,
     },
     Release {
@@ -83,6 +91,15 @@ pub fn spawn_daemon(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
 ) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_idle_telemetry(config, telemetry, Arc::new(NativeIdleTelemetry::new()))
+}
+
+/// Start the daemon on a background thread with an explicit `IdleTelemetry` source (used by tests).
+pub fn spawn_daemon_with_idle_telemetry(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+    idle_telemetry: Arc<dyn IdleTelemetry>,
+) -> io::Result<DaemonHandle> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
@@ -96,6 +113,7 @@ pub fn spawn_daemon(
             run_daemon_inner(
                 config,
                 telemetry,
+                idle_telemetry,
                 shutdown_clone,
                 tx_clone,
                 rx,
@@ -140,12 +158,14 @@ where
     let telemetry = make_telemetry(Box::new(move || {
         let _ = notify_tx.send(DaemonCommand::TelemetryTick);
     }));
-    run_daemon_inner(config, telemetry, shutdown, tx, rx, None)
+    let idle_telemetry: Arc<dyn IdleTelemetry> = Arc::new(NativeIdleTelemetry::new());
+    run_daemon_inner(config, telemetry, idle_telemetry, shutdown, tx, rx, None)
 }
 
 fn run_daemon_inner(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
+    idle_telemetry: Arc<dyn IdleTelemetry>,
     shutdown: Arc<AtomicBool>,
     tx: Sender<DaemonCommand>,
     rx: Receiver<DaemonCommand>,
@@ -174,6 +194,7 @@ fn run_daemon_inner(
 
     let topology = telemetry.topology();
     let mut last_sample = telemetry.sample();
+    let mut last_idle_sample = idle_telemetry.sample_idle();
     let mut controller = ControllerState::new(&last_sample, &topology, &config.policy);
     let mut state = GateState::new();
     let mut budget = compute_budget(
@@ -212,6 +233,7 @@ fn run_daemon_inner(
         &budget,
         &jobserver,
         last_sample,
+        last_idle_sample,
         topology,
     );
     let _ = write_status_atomic(&config.paths.status_file, &snapshot);
@@ -277,7 +299,7 @@ fn run_daemon_inner(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
-        let (pending_events, cap_reply) = match cmd {
+        let (pending_events, direct_reply) = match cmd {
             DaemonCommand::Shutdown => break,
             DaemonCommand::Acquire {
                 client_id,
@@ -304,6 +326,56 @@ fn run_daemon_inner(
                 state = next_state;
                 budget = new_budget;
                 (events, None)
+            }
+            DaemonCommand::TryAcquireIdle {
+                client_id,
+                pid,
+                command,
+                idle_req,
+                reply,
+            } => {
+                last_idle_sample = idle_telemetry.sample_idle();
+                let req = QueuedRequest {
+                    id: client_id,
+                    pid,
+                    command,
+                    enqueued_at_ms: now_ms(),
+                };
+                let new_budget = compute_budget(
+                    &topology,
+                    &controller,
+                    &config.policy,
+                    &state.cap_override,
+                    state.active_holders.len(),
+                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                );
+                let (next_state, outcome) = state.try_acquire_idle(
+                    req,
+                    controller.state,
+                    &new_budget,
+                    &last_idle_sample,
+                    &idle_req,
+                );
+                state = next_state;
+                budget = new_budget;
+                let msg = match outcome {
+                    Ok(GateEvent::Grant {
+                        id,
+                        qos,
+                        active_slots,
+                        slot_limit,
+                    }) => ServerMessage::Granted {
+                        slot_id: id,
+                        qos,
+                        active_slots,
+                        slot_limit,
+                    },
+                    Ok(GateEvent::NotifyQueued { reason, .. }) => ServerMessage::Denied { reason },
+                    Err(denial) => ServerMessage::Denied {
+                        reason: denial.to_string(),
+                    },
+                };
+                (Vec::new(), Some((reply, msg)))
             }
             DaemonCommand::Release { client_id } => {
                 clients.remove(&client_id);
@@ -362,6 +434,7 @@ fn run_daemon_inner(
             }
             DaemonCommand::TelemetryTick => {
                 let sample = telemetry.sample();
+                last_idle_sample = idle_telemetry.sample_idle();
                 let prev_pressure_state = controller.state;
                 controller = step(&controller, &sample, &topology, &config.policy);
                 if controller.state != prev_pressure_state {
@@ -409,12 +482,13 @@ fn run_daemon_inner(
             &budget,
             &jobserver,
             last_sample,
+            last_idle_sample,
             topology,
         );
         let _ = write_status_atomic(&config.paths.status_file, &snapshot);
 
         dispatch_events(&clients, pending_events, &last_sample);
-        if let Some((reply, msg)) = cap_reply {
+        if let Some((reply, msg)) = direct_reply {
             let _ = reply.send(msg);
         }
     }
@@ -524,6 +598,56 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                 }
             }
         }
+        ClientRequest::TryAcquireIdle {
+            pid,
+            command,
+            min_human_idle_ms,
+            require_ac,
+            headless_is_idle,
+        } => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if tx
+                .send(DaemonCommand::TryAcquireIdle {
+                    client_id,
+                    pid,
+                    command,
+                    idle_req: IdleAdmissionRequest {
+                        min_human_idle_ms,
+                        require_ac,
+                        headless_is_idle,
+                    },
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let Ok(msg) = reply_rx.recv_timeout(Duration::from_secs(5)) else {
+                return;
+            };
+            let granted = matches!(msg, ServerMessage::Granted { .. });
+            if send_json_line(&mut write_stream, &msg).is_err() {
+                if granted {
+                    let _ = tx.send(DaemonCommand::Release { client_id });
+                }
+                return;
+            }
+            if !granted {
+                return;
+            }
+
+            // Hold the single-flight idle lease until client EOF (clean exit or SIGKILL).
+            let mut drain_buf = [0u8; 64];
+            loop {
+                match io::Read::read(&mut reader, &mut drain_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+
+            let _ = tx.send(DaemonCommand::Release { client_id });
+        }
         ClientRequest::Acquire { pid, command } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
@@ -582,6 +706,7 @@ fn build_status_snapshot(
     budget: &ResourceBudget,
     jobserver: &FifoJobserver,
     telemetry: TelemetrySnapshot,
+    idle_telemetry: IdleTelemetrySnapshot,
     topology: crate::core::HardwareTopology,
 ) -> StatusSnapshot {
     StatusSnapshot {
@@ -605,6 +730,11 @@ fn build_status_snapshot(
             since_ms: controller.since_ms,
             reasons: controller.reasons(policy),
             signals: controller.signals(policy),
+        },
+        idle: IdleStatus {
+            human_idle: idle_telemetry.human_idle,
+            power_source: idle_telemetry.power_source,
+            active_lease: state.active_idle_holder.clone(),
         },
         telemetry,
         topology,

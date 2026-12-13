@@ -1,4 +1,5 @@
-use crate::core::QosTier;
+use crate::core::{AdmissionClass, IdleAdmissionRequest, QosTier};
+use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
 use nix::sys::signal::{Signal, kill};
@@ -15,16 +16,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+/// Distinct exit code returned when `--class idle --try` is denied (sysexits `EX_TEMPFAIL`).
+pub const EX_TEMPFAIL: i32 = 75;
+
 /// Options for `resource-gate run`.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub socket_path: std::path::PathBuf,
     pub command: Vec<String>,
     pub no_taskpolicy: bool,
+    pub class: AdmissionClass,
+    pub try_only: bool,
+    pub min_human_idle: Duration,
+    pub require_ac: bool,
+    pub headless_is_idle: bool,
+    pub skip_exit_zero: bool,
 }
 
-/// Execute a command gated by the daemon's heavy-command admission queue, falling back gracefully
-/// to direct execution (under `taskpolicy -c utility` on macOS) if the daemon is unavailable.
+/// Execute a command gated by the daemon's heavy-command admission queue or single-flight idle gate.
+/// Heavy-class requests fall back gracefully to direct execution (under `taskpolicy -c utility` on
+/// macOS) if the daemon is unavailable. Idle-class `--try` requests fail closed with `EX_TEMPFAIL`
+/// (or `0` with `--skip-exit-zero`) whenever denied or when the daemon is unreachable.
 pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
     if opts.command.is_empty() {
         return Err(io::Error::new(
@@ -34,18 +46,106 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
     }
 
     let command_summary = opts.command.join(" ");
-    let (held_stream, qos) = match acquire_slot(&opts.socket_path, &command_summary) {
-        Ok((stream, qos)) => (Some(stream), qos),
-        Err(err) => {
-            eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
-            (None, QosTier::Utility)
-        }
-    };
 
-    let status_code = spawn_and_forward_signals(&opts.command, qos, opts.no_taskpolicy)?;
-    // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
-    drop(held_stream);
-    Ok(status_code)
+    match opts.class {
+        AdmissionClass::Heavy => {
+            if opts.try_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--try is only supported with --class idle",
+                ));
+            }
+            let (held_stream, qos) = match acquire_slot(&opts.socket_path, &command_summary) {
+                Ok((stream, qos)) => (Some(stream), qos),
+                Err(err) => {
+                    eprintln!(
+                        "resource-gate: warning: daemon unavailable ({err}), running directly"
+                    );
+                    (None, QosTier::Utility)
+                }
+            };
+
+            let status_code = spawn_and_forward_signals(&opts.command, qos, opts.no_taskpolicy)?;
+            // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
+            drop(held_stream);
+            Ok(status_code)
+        }
+        AdmissionClass::Idle => {
+            if !opts.try_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--class idle requires --try",
+                ));
+            }
+            let skip_code = if opts.skip_exit_zero { 0 } else { EX_TEMPFAIL };
+            let idle_req = IdleAdmissionRequest {
+                min_human_idle_ms: opts.min_human_idle.as_millis().min(u64::MAX as u128) as u64,
+                require_ac: opts.require_ac,
+                headless_is_idle: opts.headless_is_idle,
+            };
+            match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
+                Ok(IdleAcquireOutcome::Granted(stream, qos)) => {
+                    let status_code =
+                        spawn_and_forward_signals(&opts.command, qos, opts.no_taskpolicy)?;
+                    drop(stream);
+                    Ok(status_code)
+                }
+                Ok(IdleAcquireOutcome::Denied(reason)) => {
+                    eprintln!("resource-gate: idle admission denied: {reason}");
+                    Ok(skip_code)
+                }
+                Err(err) => {
+                    eprintln!("resource-gate: idle admission denied (daemon unavailable: {err})");
+                    Ok(skip_code)
+                }
+            }
+        }
+    }
+}
+
+enum IdleAcquireOutcome {
+    Granted(UnixStream, QosTier),
+    Denied(String),
+}
+
+fn try_acquire_idle_slot(
+    socket_path: &Path,
+    command_summary: &str,
+    idle_req: &IdleAdmissionRequest,
+) -> io::Result<IdleAcquireOutcome> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    let req = ClientRequest::TryAcquireIdle {
+        pid: std::process::id(),
+        command: command_summary.to_string(),
+        min_human_idle_ms: idle_req.min_human_idle_ms,
+        require_ac: idle_req.require_ac,
+        headless_is_idle: idle_req.headless_is_idle,
+    };
+    let mut encoded =
+        serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push('\n');
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before replying",
+        ));
+    }
+
+    let msg: ServerMessage = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    match msg {
+        ServerMessage::Granted { qos, .. } => Ok(IdleAcquireOutcome::Granted(stream, qos)),
+        ServerMessage::Denied { reason } => Ok(IdleAcquireOutcome::Denied(reason)),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
+    }
 }
 
 fn acquire_slot(socket_path: &Path, command_summary: &str) -> io::Result<(UnixStream, QosTier)> {
@@ -95,8 +195,8 @@ fn acquire_slot(socket_path: &Path, command_summary: &str) -> io::Result<(UnixSt
                     last_printed = notice;
                 }
             }
-            ServerMessage::Error { message } => {
-                return Err(io::Error::other(message));
+            ServerMessage::Denied { reason } | ServerMessage::Error { message: reason } => {
+                return Err(io::Error::other(reason));
             }
             ServerMessage::CapUpdated { .. } | ServerMessage::Pong { .. } => {}
         }
@@ -273,8 +373,19 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 Some(h) => format!("{h:.1} GiB"),
                 None => "n/a".to_string(),
             };
+            let human_idle_str = match s.idle.human_idle {
+                HumanIdleReading::Idle { duration_ms } => {
+                    format!("human idle {}", format_duration_short(duration_ms / 1000))
+                }
+                HumanIdleReading::NoSession => "no interactive session".to_string(),
+                HumanIdleReading::Unavailable => "telemetry unavailable".to_string(),
+            };
+            let idle_lease_str = match &s.idle.active_lease {
+                Some(holder) => format!("active (pid {}: {})", holder.pid, holder.command),
+                None => "free".to_string(),
+            };
             let mut out = format!(
-                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, load1m {:.2})",
+                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, load1m {:.2})",
                 s.daemon_pid,
                 s.pressure.state,
                 s.telemetry.raw_pressure_level,
@@ -284,6 +395,7 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 s.heavy_slots.active,
                 s.heavy_slots.limit,
                 s.heavy_slots.queued,
+                s.idle.power_source,
                 s.jobserver.in_use,
                 s.jobserver.pool_size,
                 s.jobserver.target,

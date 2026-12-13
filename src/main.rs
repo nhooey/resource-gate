@@ -1,9 +1,9 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use resource_gate::client::{
     RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
 };
 use resource_gate::config::Config;
-use resource_gate::core::{ControllerState, step};
+use resource_gate::core::{AdmissionClass, ControllerState, step};
 use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use resource_gate::paths::GatePaths;
 use resource_gate::telemetry::{NativeTelemetry, TelemetrySource};
@@ -42,6 +42,21 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum CliRunClass {
+    Heavy,
+    Idle,
+}
+
+impl From<CliRunClass> for AdmissionClass {
+    fn from(value: CliRunClass) -> Self {
+        match value {
+            CliRunClass::Heavy => AdmissionClass::Heavy,
+            CliRunClass::Idle => AdmissionClass::Idle,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
     /// Print the effective YAML configuration to stdout.
@@ -71,8 +86,37 @@ enum Commands {
         tick_ms: Option<u64>,
     },
 
-    /// Acquire a heavy-command slot and run a command with macOS QoS wrapping.
+    /// Acquire an admission slot (heavy or idle class) and run a command with QoS wrapping.
     Run {
+        /// Admission class: `heavy` (default) or `idle`.
+        #[arg(long, value_enum, default_value_t = CliRunClass::Heavy)]
+        class: CliRunClass,
+
+        /// Non-blocking admission check: exit immediately when denied instead of waiting.
+        #[arg(long = "try")]
+        try_only: bool,
+
+        /// Minimum continuous human-idle duration required for `--class idle` (e.g. 10m, 30s).
+        #[arg(long)]
+        min_human_idle: Option<String>,
+
+        /// Require AC power for `--class idle`.
+        #[arg(long)]
+        require_ac: bool,
+
+        /// Treat hosts with no interactive/graphical/TTY session as idle (default: true).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_value_t = true,
+            default_missing_value = "true"
+        )]
+        headless_is_idle: bool,
+
+        /// Exit with code 0 instead of 75 (EX_TEMPFAIL) when `--try` is denied.
+        #[arg(long)]
+        skip_exit_zero: bool,
+
         /// Skip `taskpolicy` QoS wrapping on macOS.
         #[arg(long)]
         no_taskpolicy: bool,
@@ -247,13 +291,46 @@ fn main() -> ExitCode {
             }
         }
         Commands::Run {
+            class,
+            try_only,
+            min_human_idle,
+            require_ac,
+            headless_is_idle,
+            skip_exit_zero,
             no_taskpolicy,
             command,
         } => {
+            let class: AdmissionClass = class.into();
+            if class == AdmissionClass::Heavy
+                && (min_human_idle.is_some() || require_ac || skip_exit_zero)
+            {
+                eprintln!(
+                    "resource-gate run error: --min-human-idle, --require-ac, and --skip-exit-zero require --class idle"
+                );
+                return ExitCode::FAILURE;
+            }
+            let min_human_idle = match min_human_idle {
+                Some(raw) => match humantime::parse_duration(&raw) {
+                    Ok(dur) => dur,
+                    Err(err) => {
+                        eprintln!(
+                            "resource-gate run error: invalid --min-human-idle '{raw}': {err}"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => Duration::ZERO,
+            };
             let opts = RunOptions {
                 socket_path: paths.socket_path,
                 command,
                 no_taskpolicy,
+                class,
+                try_only,
+                min_human_idle,
+                require_ac,
+                headless_is_idle,
+                skip_exit_zero,
             };
             match run_gated_command(&opts) {
                 Ok(code) => exit_code_from_i32(code),
@@ -346,5 +423,92 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_idle_run_flags_and_headless_variants() {
+        let parsed = Cli::try_parse_from([
+            "resource-gate",
+            "run",
+            "--class",
+            "idle",
+            "--try",
+            "--min-human-idle",
+            "10m",
+            "--require-ac",
+            "--skip-exit-zero",
+            "--",
+            "echo",
+            "hi",
+        ])
+        .expect("should parse default headless_is_idle");
+        match parsed.command {
+            Commands::Run {
+                class,
+                try_only,
+                min_human_idle,
+                require_ac,
+                headless_is_idle,
+                skip_exit_zero,
+                command,
+                ..
+            } => {
+                assert_eq!(class, CliRunClass::Idle);
+                assert!(try_only);
+                assert_eq!(min_human_idle.as_deref(), Some("10m"));
+                assert_eq!(
+                    humantime::parse_duration(min_human_idle.as_deref().unwrap()).unwrap(),
+                    Duration::from_secs(600)
+                );
+                assert!(require_ac);
+                assert!(headless_is_idle);
+                assert!(skip_exit_zero);
+                assert_eq!(command, vec!["echo", "hi"]);
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+
+        let bare_headless = Cli::try_parse_from([
+            "resource-gate",
+            "run",
+            "--class",
+            "idle",
+            "--try",
+            "--headless-is-idle",
+            "--",
+            "true",
+        ])
+        .expect("bare --headless-is-idle should parse");
+        assert!(matches!(
+            bare_headless.command,
+            Commands::Run {
+                headless_is_idle: true,
+                ..
+            }
+        ));
+
+        let false_headless = Cli::try_parse_from([
+            "resource-gate",
+            "run",
+            "--class",
+            "idle",
+            "--try",
+            "--headless-is-idle=false",
+            "--",
+            "true",
+        ])
+        .expect("--headless-is-idle=false should parse");
+        assert!(matches!(
+            false_headless.command,
+            Commands::Run {
+                headless_is_idle: false,
+                ..
+            }
+        ));
     }
 }
