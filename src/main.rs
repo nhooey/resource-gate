@@ -136,6 +136,15 @@ enum Commands {
         #[arg(long)]
         no_taskpolicy: bool,
 
+        /// Allow this command to be admitted into a background backfill slot (default: true).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_value_t = true,
+            default_missing_value = "true"
+        )]
+        allow_backfill: bool,
+
         /// Command and arguments to execute once admitted.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -240,11 +249,13 @@ fn run_sample(
         } else {
             writeln!(
                 stdout,
-                "ts={} state={} raw={} kernel={} swap_in={:.1}MiB/s swap_out={:.1}MiB/s decomp={:.1}MiB/s headroom={}",
+                "ts={} state={} raw={} kernel={} cpu={} swap_in={:.1}MiB/s swap_out={:.1}MiB/s decomp={:.1}MiB/s headroom={}",
                 snap.timestamp_ms,
                 ctrl.state,
                 signals.raw_state,
                 snap.raw_pressure_level,
+                snap.cpu_utilization
+                    .map_or_else(|| "n/a".to_string(), |u| format!("{:.1}%", u * 100.0)),
                 signals.swapin_mib_per_s,
                 signals.swapout_mib_per_s,
                 signals.decompress_mib_per_s,
@@ -338,6 +349,7 @@ fn main() -> ExitCode {
             headless_is_idle,
             skip_exit_zero,
             no_taskpolicy,
+            allow_backfill,
             command,
         } => {
             let loaded_cfg = Config::load(cli.config.as_deref()).unwrap_or_default();
@@ -376,7 +388,7 @@ fn main() -> ExitCode {
                 class,
                 task_epoch_ms: task_epoch,
                 ancestor_stop_list: loaded_cfg.priority.effective_ancestor_stop_list(),
-                allow_backfill: true,
+                allow_backfill,
                 role_overrides: None,
                 try_only,
                 min_human_idle,
@@ -649,5 +661,33 @@ mod tests {
             }
             other => panic!("expected Shim command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_allow_backfill_flag_variants() {
+        let default_run = Cli::try_parse_from(["resource-gate", "run", "--", "true"]).unwrap();
+        assert!(matches!(
+            default_run.command,
+            Commands::Run {
+                allow_backfill: true,
+                ..
+            }
+        ));
+
+        let no_backfill = Cli::try_parse_from([
+            "resource-gate",
+            "run",
+            "--allow-backfill=false",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            no_backfill.command,
+            Commands::Run {
+                allow_backfill: false,
+                ..
+            }
+        ));
     }
 }

@@ -7,13 +7,15 @@ use resource_gate::client::{
 };
 use resource_gate::core::{
     HardwareTopology, HysteresisDurations, MemoryPressure, PolicyConfig, PressureState, QosTier,
-    TelemetrySnapshot, ThermalState,
+    SlotRole, TelemetrySnapshot, ThermalState,
 };
 use resource_gate::daemon::{
-    DaemonConfig, DaemonHandle, spawn_daemon, spawn_daemon_with_idle_telemetry,
+    DaemonConfig, DaemonHandle, spawn_daemon, spawn_daemon_with_controllers,
+    spawn_daemon_with_idle_telemetry,
 };
 use resource_gate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
 use resource_gate::paths::GatePaths;
+use resource_gate::process_tree::{ProcessTreeController, QosSweepResult};
 use resource_gate::protocol::{
     ClientRequest, STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot,
 };
@@ -129,6 +131,7 @@ fn fast_test_policy(heavy_slots: usize) -> PolicyConfig {
     let mut policy = PolicyConfig::default();
     policy.budget.normal.heavy_slots = heavy_slots;
     policy.sampling.warmup_ms = 0;
+    policy.backfill.cpu_dwell_ms = 0;
     policy.hysteresis.escalate_after = HysteresisDurations {
         elevated_ms: 0,
         pressured_ms: 0,
@@ -140,6 +143,18 @@ fn fast_test_policy(heavy_slots: usize) -> PolicyConfig {
         critical_ms: 0,
     };
     policy
+}
+
+struct NoopProcessTree;
+
+impl ProcessTreeController for NoopProcessTree {
+    fn apply_background_qos(&self, _root_pid: u32) -> QosSweepResult {
+        QosSweepResult::default()
+    }
+
+    fn clear_background_qos(&self, _root_pid: u32) -> QosSweepResult {
+        QosSweepResult::default()
+    }
 }
 
 fn start_test_daemon_with_policy(
@@ -159,7 +174,13 @@ fn start_test_daemon_with_policy(
         tick_interval,
         leak_grace: Duration::from_millis(120),
     };
-    let handle = spawn_daemon(config, telemetry).expect("daemon should start");
+    let handle = spawn_daemon_with_controllers(
+        config,
+        telemetry,
+        Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
+        Arc::new(NoopProcessTree),
+    )
+    .expect("daemon should start");
     (paths, handle)
 }
 
@@ -177,17 +198,18 @@ fn start_test_daemon(
 }
 
 struct TestClient {
-    _stream: UnixStream,
+    stream: UnixStream,
     reader: BufReader<UnixStream>,
 }
 
 impl TestClient {
     fn connect_and_acquire(socket_path: &Path, command: &str) -> Self {
-        Self::connect_and_acquire_with_priority(
+        Self::connect_and_acquire_full(
             socket_path,
             command,
             resource_gate::core::PriorityClass::Normal,
             None,
+            true,
         )
     }
 
@@ -196,6 +218,16 @@ impl TestClient {
         command: &str,
         priority_class: resource_gate::core::PriorityClass,
         task_epoch_ms: Option<u64>,
+    ) -> Self {
+        Self::connect_and_acquire_full(socket_path, command, priority_class, task_epoch_ms, true)
+    }
+
+    fn connect_and_acquire_full(
+        socket_path: &Path,
+        command: &str,
+        priority_class: resource_gate::core::PriorityClass,
+        task_epoch_ms: Option<u64>,
+        allow_backfill: bool,
     ) -> Self {
         let mut stream = UnixStream::connect(socket_path).expect("connect to daemon");
         stream
@@ -206,6 +238,7 @@ impl TestClient {
             command: command.to_string(),
             priority_class,
             task_epoch_ms,
+            allow_backfill,
         };
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');
@@ -213,10 +246,15 @@ impl TestClient {
         stream.flush().unwrap();
 
         let reader = BufReader::new(stream.try_clone().unwrap());
-        Self {
-            _stream: stream,
-            reader,
-        }
+        Self { stream, reader }
+    }
+
+    fn report_child_pid(&mut self, pid: u32) {
+        let req = ClientRequest::ReportChildPid { pid };
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        self.stream.write_all(line.as_bytes()).unwrap();
+        self.stream.flush().unwrap();
     }
 
     fn next_msg(&mut self) -> ServerMessage {
@@ -253,7 +291,18 @@ fn wait_for_status(paths: &GatePaths, pred: impl Fn(&StatusSnapshot) -> bool) ->
 fn socket_admission_fifo_ordering_and_status_json() {
     let tmp = TempDir::new().unwrap();
     let telemetry = FakeTelemetry::nominal();
-    let (paths, handle) = start_test_daemon(&tmp, telemetry, 2);
+    let paths = GatePaths {
+        socket_path: tmp.path().join("daemon.sock"),
+        status_file: tmp.path().join("status.json"),
+        jobserver_fifo: tmp.path().join("jobserver.fifo"),
+    };
+    let config = DaemonConfig {
+        paths: paths.clone(),
+        policy: fast_test_policy(2),
+        tick_interval: Duration::from_millis(50),
+        leak_grace: Duration::from_millis(120),
+    };
+    let handle = spawn_daemon(config, telemetry).expect("daemon should start");
 
     let mut c1 = TestClient::connect_and_acquire(&paths.socket_path, "job-1");
     assert!(matches!(
@@ -452,7 +501,18 @@ fn status_json_v2_carries_pressure_state_and_signals() {
     snap.vm_volume_free_bytes = 176 * GIB;
     telemetry.set_snapshot(snap);
 
-    let (paths, handle) = start_test_daemon(&tmp, telemetry, 2);
+    let paths = GatePaths {
+        socket_path: tmp.path().join("daemon.sock"),
+        status_file: tmp.path().join("status.json"),
+        jobserver_fifo: tmp.path().join("jobserver.fifo"),
+    };
+    let config = DaemonConfig {
+        paths: paths.clone(),
+        policy: fast_test_policy(2),
+        tick_interval: Duration::from_millis(50),
+        leak_grace: Duration::from_millis(120),
+    };
+    let handle = spawn_daemon(config, telemetry).expect("daemon should start");
     let st = wait_for_status(&paths, |s| s.schema_version == 2);
     assert_eq!(st.schema_version, 2);
     assert_eq!(st.pressure.state, PressureState::Elevated);
@@ -1548,10 +1608,10 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     assert!(stdout.contains("jobs=unset"), "stdout: {stdout}");
     assert!(
         stdout.contains(&format!(
-            "makeflags=--jobserver-auth=fifo:{}",
-            paths.jobserver_fifo.display()
+            "makeflags=--jobserver-auth=fifo:{}/slot-",
+            tmp.path().display()
         )),
-        "stdout: {stdout}"
+        "expected per-slot FIFO in MAKEFLAGS, stdout: {stdout}"
     );
     assert!(
         stdout.contains("args=+nightly test --extra=10"),
@@ -1636,5 +1696,282 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
         "stdout: {symlink_stdout}"
     );
 
+    handle.stop().unwrap();
+}
+
+struct RecordingProcessTree {
+    applied: Mutex<Vec<u32>>,
+    cleared: Mutex<Vec<u32>>,
+}
+
+impl RecordingProcessTree {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            applied: Mutex::new(Vec::new()),
+            cleared: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ProcessTreeController for RecordingProcessTree {
+    fn apply_background_qos(&self, root_pid: u32) -> QosSweepResult {
+        self.applied.lock().unwrap().push(root_pid);
+        QosSweepResult {
+            applied_pids: vec![root_pid],
+            skipped_pids: Vec::new(),
+        }
+    }
+
+    fn clear_background_qos(&self, root_pid: u32) -> QosSweepResult {
+        self.cleared.lock().unwrap().push(root_pid);
+        QosSweepResult {
+            applied_pids: vec![root_pid],
+            skipped_pids: Vec::new(),
+        }
+    }
+}
+
+fn count_fifo_bytes(path: &Path) -> usize {
+    let raw_fd = open(path, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty()).expect("open fifo");
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut bytes: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+    assert_eq!(rc, 0);
+    bytes as usize
+}
+
+#[test]
+fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
+    let tmp = TempDir::new().unwrap();
+    let telemetry = FakeTelemetry::nominal();
+    let mut snap = FakeTelemetry::nominal_snapshot(1_000);
+    snap.cpu_utilization = Some(0.90); // High CPU initially -> backfill closed.
+    telemetry.set_snapshot(snap);
+
+    let mut policy = fast_test_policy(2);
+    policy.backfill.max_cpu_utilization = 0.70;
+    policy.backfill.cpu_dwell_ms = 3_000;
+
+    let paths = GatePaths {
+        socket_path: tmp.path().join("daemon.sock"),
+        status_file: tmp.path().join("status.json"),
+        jobserver_fifo: tmp.path().join("jobserver.fifo"),
+    };
+    let recorder = RecordingProcessTree::new();
+    let config = DaemonConfig {
+        paths: paths.clone(),
+        policy,
+        tick_interval: Duration::from_millis(20),
+        leak_grace: Duration::from_millis(120),
+    };
+    let handle = spawn_daemon_with_controllers(
+        config,
+        telemetry.clone(),
+        Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
+        recorder.clone(),
+    )
+    .expect("daemon should start");
+
+    // 1. Primary job acquires primary slot with 9 FIFO tokens (12 cores - 2 reserve - 1 implicit).
+    let mut primary = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "cargo-primary",
+        resource_gate::core::PriorityClass::Normal,
+        None,
+        true,
+    );
+    let primary_fifo = match primary.next_msg() {
+        ServerMessage::Granted {
+            role: SlotRole::Primary,
+            qos: QosTier::Utility,
+            jobserver_fifo: Some(fifo),
+            fifo_tokens: Some(9),
+            ..
+        } => fifo,
+        other => panic!("expected primary grant with 9 fifo tokens, got {other:?}"),
+    };
+    assert_eq!(count_fifo_bytes(Path::new(&primary_fifo)), 9);
+
+    // 2. Non-backfill job (`nix`) stays queued while primary is running.
+    let mut nix_job = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "nix-build",
+        resource_gate::core::PriorityClass::Normal,
+        None,
+        false,
+    );
+    assert!(matches!(nix_job.next_msg(), ServerMessage::Queued { .. }));
+
+    // 3. Eligible backfill job stays queued while CPU is 90%.
+    let mut backfill = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "cargo-backfill",
+        resource_gate::core::PriorityClass::Normal,
+        None,
+        true,
+    );
+    assert!(matches!(backfill.next_msg(), ServerMessage::Queued { .. }));
+
+    // 4. Drop CPU to 35% and advance 4s (> 3s dwell) -> backfill is admitted with 3 E-core tokens!
+    snap.timestamp_ms = 2_000;
+    snap.cpu_utilization = Some(0.35);
+    let mut snap2 = snap;
+    snap2.timestamp_ms = 6_000;
+    telemetry.push_script([snap, snap2]);
+
+    let backfill_fifo = match backfill.wait_for_grant() {
+        ServerMessage::Granted {
+            role: SlotRole::Backfill,
+            qos: QosTier::Background,
+            jobserver_fifo: Some(fifo),
+            fifo_tokens: Some(3),
+            ..
+        } => fifo,
+        other => panic!("expected backfill grant with 3 fifo tokens, got {other:?}"),
+    };
+    assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 3);
+
+    // Report child PID -> daemon applies background QoS to child PID too.
+    backfill.report_child_pid(424242);
+    wait_for_status(&paths, |s| {
+        s.heavy_slots
+            .holders
+            .iter()
+            .any(|h| h.child_pid == Some(424242))
+    });
+    assert!(recorder.applied.lock().unwrap().contains(&424242));
+
+    // 5. Pressure escalation immediately shrinks backfill's per-slot FIFO to 1 token!
+    let mut elev = snap2;
+    elev.timestamp_ms = 7_000;
+    elev.thermal_state = ThermalState::Fair; // Elevated
+    telemetry.push_script([elev]);
+    wait_for_status(&paths, |s| s.pressure.state == PressureState::Elevated);
+    assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 1);
+
+    // 6. Pressure returns to Normal, then primary exits -> backfill promotes live!
+    let mut norm = elev;
+    norm.timestamp_ms = 8_000;
+    norm.thermal_state = ThermalState::Nominal;
+    telemetry.push_script([norm]);
+    wait_for_status(&paths, |s| s.pressure.state == PressureState::Normal);
+
+    drop(primary);
+    wait_for_status(&paths, |s| {
+        s.heavy_slots
+            .holders
+            .iter()
+            .any(|h| h.command == "cargo-backfill" && h.role == SlotRole::Primary)
+    });
+
+    // Backfill's FIFO resized upward live to primary's 9 tokens, and clear_background_qos ran on child!
+    assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 9);
+    assert!(recorder.cleared.lock().unwrap().contains(&424242));
+
+    // `nix-build` (`allow_backfill: false`) was NEVER admitted into backfill; it acquires primary once backfill exits.
+    drop(backfill);
+    assert!(matches!(
+        nix_job.wait_for_grant(),
+        ServerMessage::Granted {
+            role: SlotRole::Primary,
+            ..
+        }
+    ));
+
+    drop(nix_job);
+    handle.stop().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
+    use resource_gate::process_tree::is_process_darwin_bg;
+
+    let tmp = TempDir::new().unwrap();
+    let telemetry = FakeTelemetry::nominal();
+    let mut snap = FakeTelemetry::nominal_snapshot(1_000);
+    snap.cpu_utilization = Some(0.25);
+    telemetry.set_snapshot(snap);
+
+    let paths = GatePaths {
+        socket_path: tmp.path().join("daemon.sock"),
+        status_file: tmp.path().join("status.json"),
+        jobserver_fifo: tmp.path().join("jobserver.fifo"),
+    };
+    let config = DaemonConfig {
+        paths: paths.clone(),
+        policy: fast_test_policy(2),
+        tick_interval: Duration::from_millis(50),
+        leak_grace: Duration::from_millis(120),
+    };
+    let handle = spawn_daemon(config, telemetry).expect("daemon should start");
+
+    // Hold primary slot.
+    let mut primary = TestClient::connect_and_acquire(&paths.socket_path, "primary-holder");
+    assert!(matches!(
+        primary.next_msg(),
+        ServerMessage::Granted {
+            role: SlotRole::Primary,
+            ..
+        }
+    ));
+
+    // Spawn a real `resource-gate run` child that lands in backfill slot.
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let mut backfill_proc = Command::new(bin)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "--jobserver-fifo",
+            paths.jobserver_fifo.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sleep",
+            "15",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn backfill resource-gate run");
+
+    let st = wait_for_status(&paths, |s| {
+        s.heavy_slots
+            .holders
+            .iter()
+            .any(|h| h.role == SlotRole::Backfill && h.child_pid.is_some())
+    });
+    let child_pid = st
+        .heavy_slots
+        .holders
+        .iter()
+        .find(|h| h.role == SlotRole::Backfill)
+        .and_then(|h| h.child_pid)
+        .expect("backfill child pid reported");
+
+    assert_eq!(
+        is_process_darwin_bg(child_pid),
+        Some(true),
+        "expected daemon to apply PRIO_DARWIN_BG to backfill child {child_pid}"
+    );
+
+    // Primary exits -> backfill promotes live and daemon clears PRIO_DARWIN_BG!
+    drop(primary);
+    wait_for_status(&paths, |s| {
+        s.heavy_slots
+            .holders
+            .iter()
+            .any(|h| h.child_pid == Some(child_pid) && h.role == SlotRole::Primary)
+    });
+    assert_eq!(
+        is_process_darwin_bg(child_pid),
+        Some(false),
+        "expected daemon to clear PRIO_DARWIN_BG on live promotion for {child_pid}"
+    );
+
+    let _ = backfill_proc.kill();
+    let _ = backfill_proc.wait();
     handle.stop().unwrap();
 }
