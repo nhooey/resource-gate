@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,29 @@ use std::time::Duration;
 
 /// Distinct exit code returned when `--class idle --try` is denied (sysexits `EX_TEMPFAIL`).
 pub const EX_TEMPFAIL: i32 = 75;
+
+/// Environment variable exported to gated child processes to prevent nested re-entrancy deadlocks.
+pub const ENV_ACTIVE: &str = "RESOURCE_GATE_ACTIVE";
+/// Environment variable carrying the daemon-assigned slot ID into gated child processes.
+pub const ENV_SLOT_ID: &str = "RESOURCE_GATE_SLOT_ID";
+/// Environment variable carrying the scheduling role (`primary`, `idle`, `direct`) into gated children.
+pub const ENV_ROLE: &str = "RESOURCE_GATE_ROLE";
+/// Optional override for the `taskpolicy` binary path (primarily for testing).
+pub const ENV_TASKPOLICY_BIN: &str = "RESOURCE_GATE_TASKPOLICY_BIN";
+
+/// Exit code returned by macOS `/usr/sbin/taskpolicy -b` when `setpriority()` fails with `EPERM`
+/// inside `sandbox-exec` (sysexits `EX_SOFTWARE`).
+const TASKPOLICY_EPERM_EXIT_CODE: i32 = 70;
+
+struct SlotEnv<'a> {
+    slot_id: Option<u64>,
+    role: &'a str,
+}
+
+fn is_permission_denied(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
+}
 
 /// Options for `resource-gate run`.
 #[derive(Debug, Clone)]
@@ -45,6 +68,11 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         ));
     }
 
+    if env::var_os(ENV_ACTIVE).is_some_and(|v| v == "1") {
+        // Already inside a gated process tree: pass through immediately to prevent nested deadlocks.
+        return spawn_and_forward_signals(&opts.command, QosTier::Utility, true, None);
+    }
+
     let command_summary = opts.command.join(" ");
 
     match opts.class {
@@ -55,17 +83,32 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                     "--try is only supported with --class idle",
                 ));
             }
-            let (held_stream, qos) = match acquire_slot(&opts.socket_path, &command_summary) {
-                Ok((stream, qos)) => (Some(stream), qos),
+            let (held_stream, slot_id, qos, role) = match acquire_slot(
+                &opts.socket_path,
+                &command_summary,
+            ) {
+                Ok((stream, slot_id, qos)) => (Some(stream), Some(slot_id), qos, "primary"),
+                Err(err) if is_permission_denied(&err) => {
+                    eprintln!(
+                        "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
+                        opts.socket_path.display()
+                    );
+                    (None, None, QosTier::Utility, "direct")
+                }
                 Err(err) => {
                     eprintln!(
                         "resource-gate: warning: daemon unavailable ({err}), running directly"
                     );
-                    (None, QosTier::Utility)
+                    (None, None, QosTier::Utility, "direct")
                 }
             };
 
-            let status_code = spawn_and_forward_signals(&opts.command, qos, opts.no_taskpolicy)?;
+            let status_code = spawn_and_forward_signals(
+                &opts.command,
+                qos,
+                opts.no_taskpolicy,
+                Some(SlotEnv { slot_id, role }),
+            )?;
             // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
             drop(held_stream);
             Ok(status_code)
@@ -84,14 +127,28 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                 headless_is_idle: opts.headless_is_idle,
             };
             match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
-                Ok(IdleAcquireOutcome::Granted(stream, qos)) => {
-                    let status_code =
-                        spawn_and_forward_signals(&opts.command, qos, opts.no_taskpolicy)?;
+                Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos)) => {
+                    let status_code = spawn_and_forward_signals(
+                        &opts.command,
+                        qos,
+                        opts.no_taskpolicy,
+                        Some(SlotEnv {
+                            slot_id: Some(slot_id),
+                            role: "idle",
+                        }),
+                    )?;
                     drop(stream);
                     Ok(status_code)
                 }
                 Ok(IdleAcquireOutcome::Denied(reason)) => {
                     eprintln!("resource-gate: idle admission denied: {reason}");
+                    Ok(skip_code)
+                }
+                Err(err) if is_permission_denied(&err) => {
+                    eprintln!(
+                        "resource-gate: idle admission denied (permission denied connecting to {}: {err}; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR)",
+                        opts.socket_path.display()
+                    );
                     Ok(skip_code)
                 }
                 Err(err) => {
@@ -104,7 +161,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
 }
 
 enum IdleAcquireOutcome {
-    Granted(UnixStream, QosTier),
+    Granted(UnixStream, u64, QosTier),
     Denied(String),
 }
 
@@ -141,14 +198,19 @@ fn try_acquire_idle_slot(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     match msg {
-        ServerMessage::Granted { qos, .. } => Ok(IdleAcquireOutcome::Granted(stream, qos)),
+        ServerMessage::Granted { slot_id, qos, .. } => {
+            Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos))
+        }
         ServerMessage::Denied { reason } => Ok(IdleAcquireOutcome::Denied(reason)),
         ServerMessage::Error { message } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 }
 
-fn acquire_slot(socket_path: &Path, command_summary: &str) -> io::Result<(UnixStream, QosTier)> {
+fn acquire_slot(
+    socket_path: &Path,
+    command_summary: &str,
+) -> io::Result<(UnixStream, u64, QosTier)> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
         pid: std::process::id(),
@@ -178,7 +240,7 @@ fn acquire_slot(socket_path: &Path, command_summary: &str) -> io::Result<(UnixSt
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         match msg {
-            ServerMessage::Granted { qos, .. } => return Ok((stream, qos)),
+            ServerMessage::Granted { slot_id, qos, .. } => return Ok((stream, slot_id, qos)),
             ServerMessage::Queued {
                 position,
                 active_slots,
@@ -203,39 +265,119 @@ fn acquire_slot(socket_path: &Path, command_summary: &str) -> io::Result<(UnixSt
     }
 }
 
+fn probe_taskpolicy(bin: &Path, args: &[&str]) -> bool {
+    let probe_cmd = if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "true"
+    };
+    match Command::new(bin)
+        .args(args)
+        .arg(probe_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+fn resolve_taskpolicy_invocation(bin: &Path, qos: QosTier) -> Option<Vec<&'static str>> {
+    match qos {
+        QosTier::Utility => Some(vec!["-c", "utility"]),
+        QosTier::Background => {
+            if probe_taskpolicy(bin, &["-b"]) {
+                Some(vec!["-b"])
+            } else if probe_taskpolicy(bin, &["-c", "utility"]) {
+                eprintln!(
+                    "resource-gate: warning: taskpolicy -b denied (exit {TASKPOLICY_EPERM_EXIT_CODE} / EPERM, likely sandboxed); falling back to taskpolicy -c utility"
+                );
+                Some(vec!["-c", "utility"])
+            } else {
+                eprintln!(
+                    "resource-gate: warning: taskpolicy -b and -c utility unavailable (likely sandboxed); executing command directly"
+                );
+                None
+            }
+        }
+    }
+}
+
 fn spawn_and_forward_signals(
     command: &[String],
     qos: QosTier,
     no_taskpolicy: bool,
+    slot_env: Option<SlotEnv<'_>>,
 ) -> io::Result<i32> {
-    let use_taskpolicy = cfg!(target_os = "macos")
+    let custom_taskpolicy = env::var_os(ENV_TASKPOLICY_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let use_taskpolicy = (cfg!(target_os = "macos") || custom_taskpolicy.is_some())
         && !no_taskpolicy
         && env::var_os("RESOURCE_GATE_NO_TASKPOLICY").is_none_or(|v| v != "1");
 
-    let mut cmd = if use_taskpolicy {
-        let mut c = Command::new("/usr/sbin/taskpolicy");
-        match qos {
-            QosTier::Utility => {
-                c.args(["-c", "utility"]);
-            }
-            QosTier::Background => {
-                c.arg("-b");
-            }
-        }
-        c.arg(&command[0]);
-        c.args(&command[1..]);
-        c
+    let taskpolicy_bin = custom_taskpolicy.unwrap_or_else(|| PathBuf::from("/usr/sbin/taskpolicy"));
+    let taskpolicy_args = if use_taskpolicy {
+        resolve_taskpolicy_invocation(&taskpolicy_bin, qos)
     } else {
+        None
+    };
+
+    let build_direct = || {
         let mut c = Command::new(&command[0]);
         c.args(&command[1..]);
         c
     };
 
+    let mut cmd = if let Some(ref tp_args) = taskpolicy_args {
+        let mut c = Command::new(&taskpolicy_bin);
+        c.args(tp_args);
+        c.arg(&command[0]);
+        c.args(&command[1..]);
+        c
+    } else {
+        build_direct()
+    };
+
+    if let Some(ref env_meta) = slot_env {
+        cmd.env(ENV_ACTIVE, "1");
+        cmd.env(ENV_ROLE, env_meta.role);
+        if let Some(slot_id) = env_meta.slot_id {
+            cmd.env(ENV_SLOT_ID, slot_id.to_string());
+        }
+    }
+
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err)
+            if taskpolicy_args.is_some()
+                && (is_permission_denied(&err) || err.kind() == io::ErrorKind::NotFound) =>
+        {
+            eprintln!(
+                "resource-gate: warning: failed to launch taskpolicy ({err}); executing command directly"
+            );
+            let mut fallback = build_direct();
+            if let Some(ref env_meta) = slot_env {
+                fallback.env(ENV_ACTIVE, "1");
+                fallback.env(ENV_ROLE, env_meta.role);
+                if let Some(slot_id) = env_meta.slot_id {
+                    fallback.env(ENV_SLOT_ID, slot_id.to_string());
+                }
+            }
+            fallback
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()?
+        }
+        Err(err) => return Err(err),
+    };
     let child_pid = Pid::from_raw(child.id() as i32);
 
     let got_int = Arc::new(AtomicBool::new(false));
@@ -312,12 +454,20 @@ pub fn send_cap_update(
 pub enum DaemonStatusRead {
     Online(Box<StatusSnapshot>),
     Offline,
+    PermissionDenied { path: PathBuf, error: String },
 }
 
 /// Read the daemon's status snapshot and verify the recorded PID is still alive.
 pub fn read_status(paths: &GatePaths) -> DaemonStatusRead {
-    let Ok(raw) = fs::read_to_string(&paths.status_file) else {
-        return DaemonStatusRead::Offline;
+    let raw = match fs::read_to_string(&paths.status_file) {
+        Ok(raw) => raw,
+        Err(err) if is_permission_denied(&err) => {
+            return DaemonStatusRead::PermissionDenied {
+                path: paths.status_file.clone(),
+                error: err.to_string(),
+            };
+        }
+        Err(_) => return DaemonStatusRead::Offline,
     };
     let Ok(snapshot) = serde_json::from_str::<StatusSnapshot>(&raw) else {
         return DaemonStatusRead::Offline;
@@ -351,6 +501,14 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
             }),
             DaemonStatusRead::Offline => serde_json::json!({
                 "online": false,
+                "permission_denied": false,
+                "status": null,
+            }),
+            DaemonStatusRead::PermissionDenied { path, error } => serde_json::json!({
+                "online": false,
+                "permission_denied": true,
+                "path": path,
+                "error": error,
                 "status": null,
             }),
         };
@@ -360,6 +518,10 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
 
     match read {
         DaemonStatusRead::Offline => Ok("resource-gate: offline".to_string()),
+        DaemonStatusRead::PermissionDenied { path, error } => Ok(format!(
+            "resource-gate: permission denied reading {} ({error})\n  hint: likely running inside a sandbox; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR",
+            path.display()
+        )),
         DaemonStatusRead::Online(s) => {
             let comp_gib = s.telemetry.compressor_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             let swap_gib = s.telemetry.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);

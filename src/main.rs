@@ -77,9 +77,9 @@ enum Commands {
         #[arg(long)]
         heavy_slots: Option<usize>,
 
-        /// Override performance cores reserved for interactive responsiveness.
-        #[arg(long)]
-        interactive_pcore_reserve: Option<usize>,
+        /// Override cores reserved for interactive responsiveness.
+        #[arg(long, alias = "interactive-pcore-reserve")]
+        interactive_reserve: Option<usize>,
 
         /// Override telemetry polling interval in milliseconds.
         #[arg(long)]
@@ -188,7 +188,8 @@ fn run_sample(
     let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone());
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone());
 
-    let telemetry = NativeTelemetry::new(None);
+    let telemetry =
+        NativeTelemetry::new(None).with_build_process_names(config.build_process_names.clone());
     let topology = telemetry.topology();
     let policy = config.to_policy_config();
 
@@ -253,12 +254,11 @@ fn run_sample(
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let paths = GatePaths::resolve(cli.socket, cli.status_file, cli.jobserver_fifo);
 
     match cli.command {
         Commands::Daemon {
             heavy_slots,
-            interactive_pcore_reserve,
+            interactive_reserve,
             tick_ms,
         } => {
             let mut file_cfg = match Config::load(cli.config.as_deref()) {
@@ -268,20 +268,30 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            file_cfg.apply_cli_overrides(heavy_slots, interactive_pcore_reserve, tick_ms);
+            file_cfg.apply_cli_overrides(heavy_slots, interactive_reserve, tick_ms);
             if let Err(err) = file_cfg.validate() {
                 eprintln!("resource-gate config error: {err}");
                 return ExitCode::FAILURE;
             }
 
+            let paths = GatePaths::resolve_with_runtime_dir(
+                file_cfg.runtime_dir.clone(),
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            let build_process_names = file_cfg.build_process_names.clone();
             let config = DaemonConfig {
                 paths,
                 policy: file_cfg.to_policy_config(),
                 tick_interval: file_cfg.sampling.tick.max(Duration::from_millis(100)),
                 leak_grace: Duration::from_secs(3),
             };
-            match run_daemon_foreground_with_factory(config, |on_pressure_change| {
-                Arc::new(NativeTelemetry::new(Some(on_pressure_change)))
+            match run_daemon_foreground_with_factory(config, move |on_pressure_change| {
+                Arc::new(
+                    NativeTelemetry::new(Some(on_pressure_change))
+                        .with_build_process_names(build_process_names.clone()),
+                )
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -300,6 +310,15 @@ fn main() -> ExitCode {
             no_taskpolicy,
             command,
         } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
             let class: AdmissionClass = class.into();
             if class == AdmissionClass::Heavy
                 && (min_human_idle.is_some() || require_ac || skip_exit_zero)
@@ -341,6 +360,15 @@ fn main() -> ExitCode {
             }
         }
         Commands::Status { json } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
             let read = read_status(&paths);
             match format_status(&read, json) {
                 Ok(text) => {
@@ -357,18 +385,29 @@ fn main() -> ExitCode {
             heavy_slots,
             jobserver_tokens,
             reset,
-        } => match send_cap_update(&paths.socket_path, heavy_slots, jobserver_tokens, reset) {
-            Ok((slots, tokens)) => {
-                println!(
-                    "resource-gate: updated caps (heavy_slots={slots}, jobserver_tokens={tokens})"
-                );
-                ExitCode::SUCCESS
+        } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            match send_cap_update(&paths.socket_path, heavy_slots, jobserver_tokens, reset) {
+                Ok((slots, tokens)) => {
+                    println!(
+                        "resource-gate: updated caps (heavy_slots={slots}, jobserver_tokens={tokens})"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("resource-gate cap error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("resource-gate cap error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Commands::Config { action } => match action {
             ConfigCommands::Show => {
                 match Config::load(cli.config.as_deref()).and_then(|cfg| cfg.to_yaml_string()) {

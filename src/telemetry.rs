@@ -1,4 +1,6 @@
+use crate::config::DEFAULT_BUILD_PROCESS_NAMES;
 use crate::core::{HardwareTopology, MemoryPressure, TelemetrySnapshot, ThermalState};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,13 +27,15 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Process names recognized as potential GNU Make FIFO jobserver token holders.
-const BUILD_PROCESS_NAMES: &[&str] = &[
-    "cargo", "rustc", "make", "gmake", "ninja", "cc1", "cc1plus", "clang", "clang++", "ld", "lld",
-];
+fn default_build_process_set() -> HashSet<String> {
+    DEFAULT_BUILD_PROCESS_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
-fn is_build_process_name(name: &str) -> bool {
-    BUILD_PROCESS_NAMES.contains(&name)
+pub fn is_build_process_name(name: &str, allowed: &HashSet<String>) -> bool {
+    allowed.contains(name)
 }
 
 pub fn pressure_from_raw_level(raw: u64) -> MemoryPressure {
@@ -106,6 +110,7 @@ mod platform {
         topology: HardwareTopology,
         sysctl: Arc<dyn SysctlReader>,
         pressure_level: Arc<AtomicU8>,
+        build_process_names: HashSet<String>,
         // Keeps the GCD queue and dispatch source alive for the daemon's lifetime.
         _pressure_watcher: Option<MemoryPressureWatcher>,
     }
@@ -200,8 +205,14 @@ mod platform {
                 topology,
                 sysctl,
                 pressure_level,
+                build_process_names: default_build_process_set(),
                 _pressure_watcher: watcher,
             }
+        }
+
+        pub fn with_build_process_names(mut self, names: Vec<String>) -> Self {
+            self.build_process_names = names.into_iter().collect();
+            self
         }
 
         #[cfg(test)]
@@ -334,7 +345,7 @@ mod platform {
             pids.into_iter()
                 .filter(|&pid| {
                     proc_pid::name(pid as i32)
-                        .map(|n| is_build_process_name(n.trim()))
+                        .map(|n| is_build_process_name(n.trim(), &self.build_process_names))
                         .unwrap_or(false)
                 })
                 .count()
@@ -493,6 +504,7 @@ mod platform {
         topology: HardwareTopology,
         sysctl: Arc<dyn SysctlReader>,
         pressure_level: Arc<AtomicU8>,
+        build_process_names: HashSet<String>,
     }
 
     impl NativeTelemetry {
@@ -516,7 +528,13 @@ mod platform {
                 },
                 sysctl,
                 pressure_level: Arc::new(AtomicU8::new(0)),
+                build_process_names: default_build_process_set(),
             }
+        }
+
+        pub fn with_build_process_names(mut self, names: Vec<String>) -> Self {
+            self.build_process_names = names.into_iter().collect();
+            self
         }
 
         #[cfg(test)]

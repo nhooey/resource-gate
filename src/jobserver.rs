@@ -1,4 +1,5 @@
 use crate::core::{compute_jobserver_delta, compute_leaked_tokens};
+use crate::paths::ensure_runtime_dir;
 use crate::protocol::JobserverStatus;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
@@ -24,7 +25,7 @@ pub struct FifoJobserver {
 impl FifoJobserver {
     pub fn create(path: PathBuf, initial_tokens: usize) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            ensure_runtime_dir(parent)?;
         }
         if path.exists() {
             fs::remove_file(&path)?;

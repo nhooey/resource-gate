@@ -1,8 +1,8 @@
 use crate::core::{
-    Band, DecompressBands, HysteresisConfig, HysteresisDurations, LegacyStaticConfig,
-    LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState, QosTier,
-    SamplingConfig, StarvationConfig, SwapHeadroomBands, SwapinBands, SwapoutBands,
-    ThermalPolicyConfig,
+    Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig, HysteresisDurations,
+    LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
+    QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy, SwapHeadroomBands, SwapinBands,
+    SwapoutBands, ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,22 @@ use std::time::Duration;
 
 pub const APP_NAME: &str = "resource-gate";
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+/// Default process names recognized as potential GNU Make FIFO jobserver token holders.
+pub const DEFAULT_BUILD_PROCESS_NAMES: &[&str] = &[
+    "cargo", "rustc", "make", "gmake", "ninja", "cc1", "cc1plus", "clang", "clang++", "ld", "lld",
+];
+
+fn default_build_process_names() -> Vec<String> {
+    DEFAULT_BUILD_PROCESS_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_interactive_reserve() -> usize {
+    2
+}
 
 /// Errors returned while loading or validating a YAML configuration file.
 #[derive(Debug)]
@@ -336,21 +352,48 @@ fn default_background_qos() -> QosTier {
     QosTier::Background
 }
 
+impl From<StateBudget> for StateBudgetPolicy {
+    fn from(value: StateBudget) -> Self {
+        Self {
+            heavy_slots: value.heavy_slots,
+            jobserver_fraction: value.jobserver_fraction,
+            jobserver_tokens: value.jobserver_tokens,
+            qos: value.qos,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetSection {
-    #[serde(alias = "interactive-pcore-reserve")]
-    pub interactive_pcore_reserve: usize,
+    #[serde(default = "default_interactive_reserve", alias = "interactive-reserve")]
+    pub interactive_reserve: usize,
+    #[serde(
+        default,
+        alias = "interactive-pcore-reserve",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interactive_pcore_reserve: Option<usize>,
     pub normal: StateBudget,
     pub elevated: StateBudget,
     pub pressured: StateBudget,
     pub critical: StateBudget,
 }
 
+impl BudgetSection {
+    /// Resolve the effective interactive core reserve, honoring the deprecated
+    /// `interactive_pcore_reserve` field when explicitly provided.
+    pub fn effective_interactive_reserve(&self) -> usize {
+        self.interactive_pcore_reserve
+            .unwrap_or(self.interactive_reserve)
+    }
+}
+
 impl Default for BudgetSection {
     fn default() -> Self {
         Self {
-            interactive_pcore_reserve: 2,
+            interactive_reserve: default_interactive_reserve(),
+            interactive_pcore_reserve: None,
             normal: StateBudget {
                 heavy_slots: 2,
                 jobserver_fraction: Some(1.0),
@@ -405,6 +448,14 @@ impl Default for StarvationSection {
 pub struct Config {
     #[serde(default = "default_schema_version", alias = "schema-version")]
     pub schema_version: u32,
+    #[serde(
+        default,
+        alias = "runtime-dir",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_dir: Option<PathBuf>,
+    #[serde(default = "default_build_process_names", alias = "build-process-names")]
+    pub build_process_names: Vec<String>,
     pub sampling: SamplingSection,
     pub memory: MemorySection,
     pub thermal: ThermalSection,
@@ -417,6 +468,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
+            runtime_dir: None,
+            build_process_names: default_build_process_names(),
             sampling: SamplingSection::default(),
             memory: MemorySection::default(),
             thermal: ThermalSection::default(),
@@ -437,6 +490,11 @@ impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let loaded: Loaded<Self> = cli_plugin_config::load_xdg(APP_NAME, "{}", path, None, &[])?;
         loaded.value.validate()?;
+        if loaded.value.budget.interactive_pcore_reserve.is_some() {
+            eprintln!(
+                "resource-gate: warning: budget.interactive_pcore_reserve is deprecated; use budget.interactive_reserve"
+            );
+        }
         Ok(loaded.value)
     }
 
@@ -590,14 +648,15 @@ impl Config {
     pub fn apply_cli_overrides(
         &mut self,
         heavy_slots: Option<usize>,
-        interactive_pcore_reserve: Option<usize>,
+        interactive_reserve: Option<usize>,
         tick_ms: Option<u64>,
     ) {
         if let Some(slots) = heavy_slots {
             self.budget.normal.heavy_slots = slots;
         }
-        if let Some(reserve) = interactive_pcore_reserve {
-            self.budget.interactive_pcore_reserve = reserve;
+        if let Some(reserve) = interactive_reserve {
+            self.budget.interactive_reserve = reserve;
+            self.budget.interactive_pcore_reserve = None;
         }
         if let Some(ms) = tick_ms {
             self.sampling.tick = Duration::from_millis(ms.max(100));
@@ -607,8 +666,13 @@ impl Config {
     /// Convert into the runtime `PolicyConfig` consumed by the controller and daemon.
     pub fn to_policy_config(&self) -> PolicyConfig {
         PolicyConfig {
-            default_heavy_slots: self.budget.normal.heavy_slots,
-            interactive_pcore_reserve: self.budget.interactive_pcore_reserve,
+            interactive_reserve: self.budget.effective_interactive_reserve(),
+            budget: BudgetPolicyConfig {
+                normal: self.budget.normal.into(),
+                elevated: self.budget.elevated.into(),
+                pressured: self.budget.pressured.into(),
+                critical: self.budget.critical.into(),
+            },
             sampling: SamplingConfig {
                 rate_window_ms: self.sampling.rate_window.as_millis() as u64,
                 warmup_ms: self.sampling.warmup.as_millis() as u64,
@@ -769,7 +833,7 @@ starvation:
         assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
         assert_eq!(cfg.sampling.rate_window, Duration::from_secs(20));
         assert_eq!(cfg.sampling.warmup, Duration::from_secs(10));
-        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.budget.effective_interactive_reserve(), 3);
         assert_eq!(cfg.starvation.max_wait, Duration::from_secs(15 * 60));
     }
 
@@ -787,19 +851,19 @@ budget:
 "#;
         let mut cfg = Config::from_yaml_str(yaml).unwrap();
         assert_eq!(cfg.budget.normal.heavy_slots, 4);
-        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.budget.effective_interactive_reserve(), 3);
         assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
 
         // Unset CLI options preserve YAML values:
         cfg.apply_cli_overrides(None, None, None);
         assert_eq!(cfg.budget.normal.heavy_slots, 4);
-        assert_eq!(cfg.budget.interactive_pcore_reserve, 3);
+        assert_eq!(cfg.budget.effective_interactive_reserve(), 3);
         assert_eq!(cfg.sampling.tick, Duration::from_secs(2));
 
         // Explicit CLI options override YAML values:
         cfg.apply_cli_overrides(Some(1), Some(4), Some(500));
         assert_eq!(cfg.budget.normal.heavy_slots, 1);
-        assert_eq!(cfg.budget.interactive_pcore_reserve, 4);
+        assert_eq!(cfg.budget.effective_interactive_reserve(), 4);
         assert_eq!(cfg.sampling.tick, Duration::from_millis(500));
     }
 
@@ -861,9 +925,56 @@ budget:
             cfg.hysteresis.escalate_after.elevated,
             Duration::from_secs(4)
         );
-        assert_eq!(cfg.budget.interactive_pcore_reserve, 4);
+        assert_eq!(cfg.budget.effective_interactive_reserve(), 4);
         assert_eq!(cfg.starvation.max_wait, Duration::from_secs(15 * 60));
         assert_eq!(cfg.thermal.fair, PressureState::Pressured);
+    }
+
+    #[test]
+    fn to_policy_config_propagates_all_state_budgets_and_runtime_fields() {
+        let yaml = r#"
+runtime_dir: /tmp/resource-gate-test
+build_process_names: [cargo, rustc, bazel]
+budget:
+  interactive_reserve: 1
+  normal:
+    heavy_slots: 1
+    jobserver_fraction: 0.9
+    qos: utility
+  elevated:
+    heavy_slots: 1
+    jobserver_fraction: 0.6
+    qos: utility
+  pressured:
+    heavy_slots: 0
+    jobserver_tokens: 3
+    qos: background
+  critical:
+    heavy_slots: 0
+    jobserver_tokens: 2
+    qos: background
+"#;
+        let cfg = Config::from_yaml_str(yaml).expect("valid YAML should load");
+        assert_eq!(
+            cfg.runtime_dir,
+            Some(PathBuf::from("/tmp/resource-gate-test"))
+        );
+        assert_eq!(cfg.build_process_names, vec!["cargo", "rustc", "bazel"]);
+
+        let policy = cfg.to_policy_config();
+        assert_eq!(policy.interactive_reserve, 1);
+        assert_eq!(policy.budget.normal.heavy_slots, 1);
+        assert_eq!(policy.budget.normal.jobserver_fraction, Some(0.9));
+        assert_eq!(policy.budget.normal.qos, QosTier::Utility);
+        assert_eq!(policy.budget.elevated.heavy_slots, 1);
+        assert_eq!(policy.budget.elevated.jobserver_fraction, Some(0.6));
+        assert_eq!(policy.budget.elevated.qos, QosTier::Utility);
+        assert_eq!(policy.budget.pressured.heavy_slots, 0);
+        assert_eq!(policy.budget.pressured.jobserver_tokens, Some(3));
+        assert_eq!(policy.budget.pressured.qos, QosTier::Background);
+        assert_eq!(policy.budget.critical.heavy_slots, 0);
+        assert_eq!(policy.budget.critical.jobserver_tokens, Some(2));
+        assert_eq!(policy.budget.critical.qos, QosTier::Background);
     }
 
     #[test]

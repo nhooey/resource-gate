@@ -126,10 +126,8 @@ impl TelemetrySource for FakeTelemetry {
 }
 
 fn fast_test_policy(heavy_slots: usize) -> PolicyConfig {
-    let mut policy = PolicyConfig {
-        default_heavy_slots: heavy_slots,
-        ..PolicyConfig::default()
-    };
+    let mut policy = PolicyConfig::default();
+    policy.budget.normal.heavy_slots = heavy_slots;
     policy.sampling.warmup_ms = 0;
     policy.hysteresis.escalate_after = HysteresisDurations {
         elevated_ms: 0,
@@ -343,7 +341,7 @@ fn pressure_and_thermal_gates_hold_new_admissions_without_starving_active() {
     wait_for_status(&paths, |s| s.pressure.state == PressureState::Normal);
     let (slots, tokens) = send_cap_update(&paths.socket_path, None, None, true).unwrap();
     assert_eq!(slots, 2);
-    assert_eq!(tokens, 6);
+    assert_eq!(tokens, 10);
 
     drop(c1);
     drop(c2);
@@ -582,16 +580,16 @@ fn jobserver_fifo_token_pool_resizes_and_recovers_leaked_tokens() {
 
     let mut buf = [0u8; 2];
     let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-    assert_eq!(n, 2, "should acquire 2 tokens from initial pool of 6");
+    assert_eq!(n, 2, "should acquire 2 tokens from initial pool of 10");
 
     wait_for_status(&paths, |s| {
-        s.jobserver.available == 4 && s.jobserver.in_use == 2
+        s.jobserver.available == 8 && s.jobserver.in_use == 2
     });
 
     telemetry.set_active_builds(0);
 
     wait_for_status(&paths, |s| {
-        s.jobserver.available == 6 && s.jobserver.in_use == 0
+        s.jobserver.available == 10 && s.jobserver.in_use == 0
     });
 
     let (_, tokens) = send_cap_update(&paths.socket_path, None, Some(3), false).unwrap();
@@ -994,4 +992,215 @@ fn idle_class_try_fails_closed_when_daemon_offline() {
         .expect("run idle offline with skip-exit-zero");
     assert_eq!(out_zero.status.code(), Some(0));
     assert!(out_zero.stdout.is_empty());
+}
+
+#[test]
+fn nested_resource_gate_run_passes_through_without_deadlocking() {
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    // heavy_slots = 1 would deadlock immediately if nested run tried to acquire a second slot.
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+
+    let out = Command::new(bin)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            bin,
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s|%s|%s' \"$RESOURCE_GATE_ACTIVE\" \"$RESOURCE_GATE_ROLE\" \"$RESOURCE_GATE_SLOT_ID\"",
+        ])
+        .output()
+        .expect("nested resource-gate run should complete without deadlocking");
+
+    assert!(
+        out.status.success(),
+        "nested run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = stdout.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected output: {stdout}");
+    assert_eq!(parts[0], "1");
+    assert_eq!(parts[1], "primary");
+    assert!(
+        parts[2].parse::<u64>().is_ok(),
+        "expected numeric slot id, got: {}",
+        parts[2]
+    );
+
+    handle.stop().unwrap();
+}
+
+#[test]
+fn custom_runtime_dir_env_wires_status_and_creates_0700_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let rt_dir = tmp.path().join("custom-rt");
+    let tel = FakeTelemetry::nominal();
+    let paths = GatePaths {
+        socket_path: rt_dir.join("daemon.sock"),
+        status_file: rt_dir.join("status.json"),
+        jobserver_fifo: rt_dir.join("jobserver.fifo"),
+    };
+    let handle = spawn_daemon(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy: fast_test_policy(1),
+            tick_interval: Duration::from_millis(50),
+            leak_grace: Duration::from_millis(200),
+        },
+        tel,
+    )
+    .expect("start daemon in custom runtime_dir");
+
+    wait_for_status(&paths, |_| true);
+    let mode = std::fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "runtime_dir should be 0700");
+
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let out = Command::new(bin)
+        .env("RESOURCE_GATE_RUNTIME_DIR", &rt_dir)
+        .env_remove("RESOURCE_GATE_SOCKET")
+        .env_remove("RESOURCE_GATE_STATUS_FILE")
+        .env_remove("RESOURCE_GATE_JOBSERVER_FIFO")
+        .args(["status", "--json"])
+        .output()
+        .expect("run status with RESOURCE_GATE_RUNTIME_DIR");
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["online"], true);
+
+    handle.stop().unwrap();
+}
+
+#[test]
+fn status_distinguishes_permission_denied_from_offline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let restricted_dir = tmp.path().join("no-access");
+    std::fs::create_dir(&restricted_dir).unwrap();
+    let status_file = restricted_dir.join("status.json");
+    std::fs::write(&status_file, "{}").unwrap();
+
+    // Remove all permissions so reading status.json fails with EACCES/PermissionDenied.
+    std::fs::set_permissions(&status_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let paths = GatePaths {
+        socket_path: restricted_dir.join("daemon.sock"),
+        status_file: status_file.clone(),
+        jobserver_fifo: restricted_dir.join("jobserver.fifo"),
+    };
+    let read = read_status(&paths);
+    // Restore permissions before asserting so TempDir cleanup always succeeds.
+    let _ = std::fs::set_permissions(&status_file, std::fs::Permissions::from_mode(0o600));
+
+    assert!(
+        matches!(read, DaemonStatusRead::PermissionDenied { .. }),
+        "expected PermissionDenied, got {read:?}"
+    );
+    let human = format_status(&read, false).unwrap();
+    assert!(human.contains("permission denied"));
+    assert!(human.contains("RESOURCE_GATE_RUNTIME_DIR"));
+
+    let json_text = format_status(&read, true).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(parsed["online"], false);
+    assert_eq!(parsed["permission_denied"], true);
+}
+
+#[test]
+fn taskpolicy_background_eperm_falls_back_gracefully() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    // Elevated pressure uses Background QoS by default.
+    tel.set_thermal(ThermalState::Fair);
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+
+    // Mock taskpolicy: reject `-b` with exit 70 (simulating sandbox-exec EPERM), allow `-c utility`.
+    let mock_tp_utility = tmp.path().join("mock-taskpolicy-utility.sh");
+    std::fs::write(
+        &mock_tp_utility,
+        "#!/bin/sh\nif [ \"$1\" = \"-b\" ]; then\n  exit 70\nfi\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"utility\" ]; then\n  shift 2\n  exec \"$@\"\nfi\nexit 70\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_tp_utility, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let out = Command::new(bin)
+        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_utility)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ok-utility",
+        ])
+        .output()
+        .expect("run with mock taskpolicy falling back to -c utility");
+    assert!(
+        out.status.success(),
+        "expected success after -b fallback, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok-utility");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("falling back to taskpolicy -c utility"),
+        "expected fallback warning, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Mock taskpolicy: reject BOTH `-b` and `-c utility` with exit 70 -> direct exec fallback.
+    let mock_tp_deny_all = tmp.path().join("mock-taskpolicy-deny-all.sh");
+    std::fs::write(&mock_tp_deny_all, "#!/bin/sh\nexit 70\n").unwrap();
+    std::fs::set_permissions(&mock_tp_deny_all, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_direct = Command::new(bin)
+        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_deny_all)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ok-direct",
+        ])
+        .output()
+        .expect("run with mock taskpolicy falling back to direct exec");
+    assert!(
+        out_direct.status.success(),
+        "expected success after direct exec fallback, stderr: {}",
+        String::from_utf8_lossy(&out_direct.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_direct.stdout).trim(),
+        "ok-direct"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_direct.stderr).contains("executing command directly"),
+        "expected direct fallback warning, got: {}",
+        String::from_utf8_lossy(&out_direct.stderr)
+    );
+
+    handle.stop().unwrap();
 }
