@@ -1,10 +1,12 @@
 use crate::core::{
     CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, PolicyConfig,
-    PriorityClass, QueuedRequest, ResourceBudget, TelemetrySnapshot, compute_budget, step,
+    PriorityClass, QueuedRequest, ResourceBudget, SlotRole, TelemetrySnapshot, compute_budget,
+    step,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
 use crate::paths::{GatePaths, ensure_runtime_dir};
+use crate::process_tree::{NativeProcessTreeController, ProcessTreeController};
 use crate::protocol::{
     ClientRequest, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
     ServerMessage, StatusSnapshot,
@@ -29,7 +31,12 @@ enum DaemonCommand {
         command: String,
         priority_class: PriorityClass,
         task_epoch_ms: Option<u64>,
+        allow_backfill: bool,
         reply: Sender<ServerMessage>,
+    },
+    ReportChildPid {
+        client_id: u64,
+        child_pid: u32,
     },
     TryAcquireIdle {
         client_id: u64,
@@ -102,6 +109,21 @@ pub fn spawn_daemon_with_idle_telemetry(
     telemetry: Arc<dyn TelemetrySource>,
     idle_telemetry: Arc<dyn IdleTelemetry>,
 ) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_controllers(
+        config,
+        telemetry,
+        idle_telemetry,
+        Arc::new(NativeProcessTreeController),
+    )
+}
+
+/// Start the daemon on a background thread with explicit telemetry and process-tree controllers.
+pub fn spawn_daemon_with_controllers(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+    idle_telemetry: Arc<dyn IdleTelemetry>,
+    process_tree: Arc<dyn ProcessTreeController>,
+) -> io::Result<DaemonHandle> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
@@ -116,6 +138,7 @@ pub fn spawn_daemon_with_idle_telemetry(
                 config,
                 telemetry,
                 idle_telemetry,
+                process_tree,
                 shutdown_clone,
                 tx_clone,
                 rx,
@@ -161,13 +184,25 @@ where
         let _ = notify_tx.send(DaemonCommand::TelemetryTick);
     }));
     let idle_telemetry: Arc<dyn IdleTelemetry> = Arc::new(NativeIdleTelemetry::new());
-    run_daemon_inner(config, telemetry, idle_telemetry, shutdown, tx, rx, None)
+    let process_tree: Arc<dyn ProcessTreeController> = Arc::new(NativeProcessTreeController);
+    run_daemon_inner(
+        config,
+        telemetry,
+        idle_telemetry,
+        process_tree,
+        shutdown,
+        tx,
+        rx,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_daemon_inner(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
     idle_telemetry: Arc<dyn IdleTelemetry>,
+    process_tree: Arc<dyn ProcessTreeController>,
     shutdown: Arc<AtomicBool>,
     tx: Sender<DaemonCommand>,
     rx: Receiver<DaemonCommand>,
@@ -293,6 +328,7 @@ fn run_daemon_inner(
         })?;
 
     let mut clients: HashMap<u64, Sender<ServerMessage>> = HashMap::new();
+    let mut slot_fifos: HashMap<u64, FifoJobserver> = HashMap::new();
 
     while !shutdown.load(Ordering::SeqCst) {
         let cmd = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -309,6 +345,7 @@ fn run_daemon_inner(
                 command,
                 priority_class,
                 task_epoch_ms,
+                allow_backfill,
                 reply,
             } => {
                 clients.insert(client_id, reply);
@@ -321,6 +358,7 @@ fn run_daemon_inner(
                     enqueued_at_ms,
                     priority_class,
                     task_epoch_ms: resolved_epoch,
+                    allow_backfill,
                 };
                 let new_budget = compute_budget(
                     &topology,
@@ -340,6 +378,20 @@ fn run_daemon_inner(
                 budget = new_budget;
                 (events, None)
             }
+            DaemonCommand::ReportChildPid {
+                client_id,
+                child_pid,
+            } => {
+                state = state.set_holder_child_pid(client_id, child_pid);
+                if state
+                    .active_holders
+                    .iter()
+                    .any(|h| h.id == client_id && h.role == SlotRole::Backfill)
+                {
+                    let _ = process_tree.apply_background_qos(child_pid);
+                }
+                (Vec::new(), None)
+            }
             DaemonCommand::TryAcquireIdle {
                 client_id,
                 pid,
@@ -356,6 +408,7 @@ fn run_daemon_inner(
                     enqueued_at_ms: ts_ms,
                     priority_class: PriorityClass::Idle,
                     task_epoch_ms: ts_ms,
+                    allow_backfill: false,
                 };
                 let new_budget = compute_budget(
                     &topology,
@@ -377,16 +430,24 @@ fn run_daemon_inner(
                 let msg = match outcome {
                     Ok(GateEvent::Grant {
                         id,
+                        role,
                         qos,
                         active_slots,
                         slot_limit,
+                        fifo_tokens,
                     }) => ServerMessage::Granted {
                         slot_id: id,
+                        role,
                         qos,
                         active_slots,
                         slot_limit,
+                        jobserver_fifo: None,
+                        fifo_tokens: Some(fifo_tokens),
                     },
                     Ok(GateEvent::NotifyQueued { reason, .. }) => ServerMessage::Denied { reason },
+                    Ok(GateEvent::Promote { .. }) => ServerMessage::Denied {
+                        reason: "unexpected promotion for idle lease".to_string(),
+                    },
                     Err(denial) => ServerMessage::Denied {
                         reason: denial.to_string(),
                     },
@@ -395,6 +456,7 @@ fn run_daemon_inner(
             }
             DaemonCommand::Release { client_id } => {
                 clients.remove(&client_id);
+                slot_fifos.remove(&client_id);
                 let active_after = state
                     .active_holders
                     .iter()
@@ -453,6 +515,7 @@ fn run_daemon_inner(
                 state = next_state;
                 budget = new_budget;
                 let _ = jobserver.resize(budget.jobserver_token_target);
+                resize_active_slot_fifos(&mut slot_fifos, &state, &budget);
                 let msg = ServerMessage::CapUpdated {
                     heavy_slot_limit: budget.heavy_slot_limit,
                     jobserver_token_target: budget.jobserver_token_target,
@@ -497,11 +560,61 @@ fn run_daemon_inner(
                 state = next_state;
                 budget = new_budget;
                 let _ = jobserver.resize(budget.jobserver_token_target);
+                resize_active_slot_fifos(&mut slot_fifos, &state, &budget);
+                for holder in &state.active_holders {
+                    if holder.role == SlotRole::Backfill {
+                        let root = holder.child_pid.unwrap_or(holder.pid);
+                        let _ = process_tree.apply_background_qos(root);
+                    }
+                }
                 let active_builds = telemetry.count_active_build_processes();
                 let _ = jobserver.check_and_recover_leaks(active_builds, Instant::now());
                 (events, None)
             }
         };
+
+        // Materialize per-slot FIFOs and apply/clear PRIO_DARWIN_BG before writing status.json
+        // and notifying clients so callers see ready FIFOs and consistent snapshots.
+        let mut granted_fifos: HashMap<u64, String> = HashMap::new();
+        for event in &pending_events {
+            match event {
+                GateEvent::Grant {
+                    id,
+                    role,
+                    fifo_tokens,
+                    ..
+                } => {
+                    let fifo_path = config.paths.slot_fifo_path(*id);
+                    if let Ok(fifo) = FifoJobserver::create(fifo_path.clone(), *fifo_tokens) {
+                        let fifo_str = fifo_path.to_string_lossy().into_owned();
+                        slot_fifos.insert(*id, fifo.with_leak_grace(config.leak_grace));
+                        state = state.set_holder_fifo_path(*id, fifo_str.clone());
+                        granted_fifos.insert(*id, fifo_str);
+                    }
+                    if *role == SlotRole::Backfill {
+                        if let Some(holder) = state.active_holders.iter().find(|h| h.id == *id) {
+                            let _ = process_tree.apply_background_qos(holder.pid);
+                        }
+                    }
+                }
+                GateEvent::Promote {
+                    id,
+                    pid,
+                    child_pid,
+                    fifo_tokens,
+                    ..
+                } => {
+                    if let Some(fifo) = slot_fifos.get_mut(id) {
+                        let _ = fifo.resize(*fifo_tokens);
+                    }
+                    let _ = process_tree.clear_background_qos(*pid);
+                    if let Some(cpid) = child_pid {
+                        let _ = process_tree.clear_background_qos(*cpid);
+                    }
+                }
+                GateEvent::NotifyQueued { .. } => {}
+            }
+        }
 
         // Write status.json before dispatching client replies so callers observe a consistent snapshot.
         let snapshot = build_status_snapshot(
@@ -519,7 +632,7 @@ fn run_daemon_inner(
         );
         let _ = write_status_atomic(&config.paths.status_file, &snapshot);
 
-        dispatch_events(&clients, pending_events, &last_sample);
+        dispatch_events(&clients, pending_events, &granted_fifos, &last_sample);
         if let Some((reply, msg)) = direct_reply {
             let _ = reply.send(msg);
         }
@@ -532,28 +645,52 @@ fn run_daemon_inner(
     Ok(())
 }
 
+fn resize_active_slot_fifos(
+    slot_fifos: &mut HashMap<u64, FifoJobserver>,
+    state: &GateState,
+    budget: &ResourceBudget,
+) {
+    for holder in &state.active_holders {
+        if let Some(fifo) = slot_fifos.get_mut(&holder.id) {
+            let target = match holder.role {
+                SlotRole::Primary => budget.primary_fifo_tokens,
+                SlotRole::Backfill => budget.backfill_fifo_tokens,
+                SlotRole::Idle => 1,
+            };
+            let _ = fifo.resize(target);
+        }
+    }
+}
+
 fn dispatch_events(
     clients: &HashMap<u64, Sender<ServerMessage>>,
     events: Vec<GateEvent>,
+    granted_fifos: &HashMap<u64, String>,
     telemetry: &TelemetrySnapshot,
 ) {
     for event in events {
         match event {
             GateEvent::Grant {
                 id,
+                role,
                 qos,
                 active_slots,
                 slot_limit,
+                fifo_tokens,
             } => {
                 if let Some(tx) = clients.get(&id) {
                     let _ = tx.send(ServerMessage::Granted {
                         slot_id: id,
+                        role,
                         qos,
                         active_slots,
                         slot_limit,
+                        jobserver_fifo: granted_fifos.get(&id).cloned(),
+                        fifo_tokens: Some(fifo_tokens),
                     });
                 }
             }
+            GateEvent::Promote { .. } => {}
             GateEvent::NotifyQueued {
                 id,
                 position,
@@ -680,11 +817,21 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
 
             let _ = tx.send(DaemonCommand::Release { client_id });
         }
+        ClientRequest::ReportChildPid { .. } => {
+            let _ = send_json_line(
+                &mut write_stream,
+                &ServerMessage::Error {
+                    message: "report_child_pid must follow acquire on the same connection"
+                        .to_string(),
+                },
+            );
+        }
         ClientRequest::Acquire {
             pid,
             command,
             priority_class,
             task_epoch_ms,
+            allow_backfill,
         } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
@@ -694,6 +841,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     command,
                     priority_class,
                     task_epoch_ms,
+                    allow_backfill,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -710,13 +858,23 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                 }
             });
 
-            // Block reading from the client socket until EOF (clean exit or SIGKILL).
+            // Read follow-up messages (e.g. ReportChildPid) until EOF (clean exit or SIGKILL).
             // Kernel closes the peer fd immediately on SIGKILL, guaranteeing instant slot release.
-            let mut drain_buf = [0u8; 64];
+            let mut follow_up = String::new();
             loop {
-                match io::Read::read(&mut reader, &mut drain_buf) {
+                follow_up.clear();
+                match reader.read_line(&mut follow_up) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        if let Ok(ClientRequest::ReportChildPid { pid: child_pid }) =
+                            serde_json::from_str::<ClientRequest>(follow_up.trim())
+                        {
+                            let _ = tx.send(DaemonCommand::ReportChildPid {
+                                client_id,
+                                child_pid,
+                            });
+                        }
+                    }
                 }
             }
 
@@ -758,6 +916,9 @@ fn build_status_snapshot(
         heavy_slots: HeavySlotsStatus {
             active: state.active_holders.len(),
             limit: budget.heavy_slot_limit,
+            primary_limit: budget.primary_slot_limit,
+            backfill_limit: budget.backfill_slot_limit,
+            backfill_blocked_reason: budget.backfill_block_reason.clone(),
             queued: state.queue.len(),
             cap_override: state.cap_override.heavy_slots,
             holders: state.active_holders.clone(),

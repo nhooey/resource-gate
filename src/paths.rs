@@ -52,6 +52,14 @@ impl GatePaths {
             jobserver_fifo,
         }
     }
+
+    /// Resolve the per-slot jobserver FIFO path (`slot-<id>.fifo`) in the runtime directory.
+    pub fn slot_fifo_path(&self, slot_id: u64) -> PathBuf {
+        self.jobserver_fifo
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .join(format!("slot-{slot_id}.fifo"))
+    }
 }
 
 /// Ensure a runtime directory exists with owner-only `0700` permissions.

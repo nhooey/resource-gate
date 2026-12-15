@@ -10,6 +10,72 @@ fn default_page_size() -> u64 {
     16_384
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Cumulative host CPU ticks across all cores for instantaneous utilization delta sampling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTicks {
+    pub user: u64,
+    pub system: u64,
+    pub nice: u64,
+    pub idle: u64,
+}
+
+impl CpuTicks {
+    pub const fn active(self) -> u64 {
+        self.user
+            .saturating_add(self.system)
+            .saturating_add(self.nice)
+    }
+
+    pub const fn total(self) -> u64 {
+        self.active().saturating_add(self.idle)
+    }
+}
+
+/// Compute instantaneous CPU utilization in `[0.0, 1.0]` from two cumulative `CpuTicks` readings.
+/// Returns `None` on zero elapsed ticks or counter regression/wrap.
+pub fn compute_cpu_utilization(prev: CpuTicks, curr: CpuTicks) -> Option<f64> {
+    if curr.user < prev.user
+        || curr.system < prev.system
+        || curr.nice < prev.nice
+        || curr.idle < prev.idle
+    {
+        return None;
+    }
+    let d_active = (curr.user - prev.user)
+        .saturating_add(curr.system - prev.system)
+        .saturating_add(curr.nice - prev.nice);
+    let d_idle = curr.idle - prev.idle;
+    let d_total = d_active.saturating_add(d_idle);
+    if d_total == 0 {
+        return None;
+    }
+    Some((d_active as f64 / d_total as f64).clamp(0.0, 1.0))
+}
+
+/// Scheduling role assigned to an admitted slot holder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotRole {
+    #[default]
+    Primary,
+    Backfill,
+    Idle,
+}
+
+impl fmt::Display for SlotRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Primary => write!(f, "primary"),
+            Self::Backfill => write!(f, "backfill"),
+            Self::Idle => write!(f, "idle"),
+        }
+    }
+}
+
 /// macOS unified-memory pressure level (from `kern.memorystatus_vm_pressure_level` / GCD).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +194,8 @@ pub struct TelemetrySnapshot {
     pub swap_used_bytes: u64,
     pub swap_total_bytes: u64,
     pub load_avg_1m: f64,
+    #[serde(default)]
+    pub cpu_utilization: Option<f64>,
     #[serde(default = "default_page_size")]
     pub page_size_bytes: u64,
     #[serde(default)]
@@ -178,6 +246,7 @@ impl Default for TelemetrySnapshot {
             swap_used_bytes: 0,
             swap_total_bytes: 0,
             load_avg_1m: 0.0,
+            cpu_utilization: None,
             page_size_bytes: default_page_size(),
             raw_pressure_level: 1,
             memorystatus_level: None,
@@ -579,6 +648,86 @@ impl Default for PriorityPolicyConfig {
     }
 }
 
+/// Configuration for two-role primary + hysteresis-gated backfill scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BackfillPolicyConfig {
+    pub primary_slots: usize,
+    pub backfill_slots: usize,
+    pub max_cpu_utilization: f64,
+    pub cpu_dwell_ms: u64,
+    pub min_available_memory_pct: f64,
+    pub min_swap_headroom_gib: f64,
+}
+
+impl Default for BackfillPolicyConfig {
+    fn default() -> Self {
+        Self {
+            primary_slots: 1,
+            backfill_slots: 1,
+            max_cpu_utilization: 0.70,
+            cpu_dwell_ms: 4_000,
+            min_available_memory_pct: 25.0,
+            min_swap_headroom_gib: 24.0,
+        }
+    }
+}
+
+/// Structured reason explaining why backfill admission is currently closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BackfillBlockReason {
+    Disabled,
+    PressureNotNormal { state: PressureState },
+    Warmup,
+    LowAvailableMemory { available_pct: f64, min_pct: f64 },
+    LowSwapHeadroom { headroom_gib: f64, min_gib: f64 },
+    HighCpuUtilization { utilization: f64, max: f64 },
+    CpuDwellPending { elapsed_ms: u64, required_ms: u64 },
+    CpuTelemetryUnavailable,
+}
+
+impl fmt::Display for BackfillBlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "backfill disabled"),
+            Self::PressureNotNormal { state } => {
+                write!(f, "pressure state is {state} (requires normal)")
+            }
+            Self::Warmup => write!(f, "warming up telemetry"),
+            Self::LowAvailableMemory {
+                available_pct,
+                min_pct,
+            } => write!(
+                f,
+                "available memory {available_pct:.0}% < floor {min_pct:.0}%"
+            ),
+            Self::LowSwapHeadroom {
+                headroom_gib,
+                min_gib,
+            } => write!(
+                f,
+                "swap headroom {headroom_gib:.1} GiB < floor {min_gib:.1} GiB"
+            ),
+            Self::HighCpuUtilization { utilization, max } => write!(
+                f,
+                "cpu utilization {:.0}% > watermark {:.0}%",
+                utilization * 100.0,
+                max * 100.0
+            ),
+            Self::CpuDwellPending {
+                elapsed_ms,
+                required_ms,
+            } => write!(
+                f,
+                "low cpu dwell {:.1}s / {:.1}s",
+                *elapsed_ms as f64 / 1000.0,
+                *required_ms as f64 / 1000.0
+            ),
+            Self::CpuTelemetryUnavailable => write!(f, "cpu utilization telemetry unavailable"),
+        }
+    }
+}
+
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -590,6 +739,7 @@ pub struct PolicyConfig {
     pub hysteresis: HysteresisConfig,
     pub starvation: StarvationConfig,
     pub priority: PriorityPolicyConfig,
+    pub backfill: BackfillPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -603,6 +753,7 @@ impl Default for PolicyConfig {
             hysteresis: HysteresisConfig::default(),
             starvation: StarvationConfig::default(),
             priority: PriorityPolicyConfig::default(),
+            backfill: BackfillPolicyConfig::default(),
         }
     }
 }
@@ -782,6 +933,8 @@ pub struct PressureSignals {
     pub decompress_mib_per_s: f64,
     pub swap_headroom_gib: Option<f64>,
     pub available_memory_pct: Option<f64>,
+    #[serde(default)]
+    pub cpu_utilization: Option<f64>,
     pub warmed_up: bool,
     pub exit_condition: Option<String>,
 }
@@ -811,6 +964,8 @@ pub struct ControllerState {
     pub ewma: RateEwma,
     pub last_counters: Option<CounterSnapshot>,
     pub last_load_avg_1m: f64,
+    pub last_cpu_utilization: Option<f64>,
+    pub cpu_low_since_ms: Option<u64>,
     pub last_headroom_gib: Option<f64>,
     pub last_available_pct: Option<f64>,
     pending: PendingTransition,
@@ -829,12 +984,72 @@ impl ControllerState {
             ewma: RateEwma::default(),
             last_counters: None,
             last_load_avg_1m: snap.load_avg_1m,
+            last_cpu_utilization: snap.cpu_utilization,
+            cpu_low_since_ms: None,
             last_headroom_gib: snap.swap_headroom_gib(),
             last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
             pending: PendingTransition::None,
         };
         init = step(&init, snap, topology, cfg);
         init
+    }
+
+    /// Evaluate whether the hysteresis-gated backfill admission criteria are satisfied.
+    pub fn backfill_eligible(&self, cfg: &PolicyConfig) -> Result<(), BackfillBlockReason> {
+        if cfg.backfill.backfill_slots == 0 {
+            return Err(BackfillBlockReason::Disabled);
+        }
+        if self.state != PressureState::Normal {
+            return Err(BackfillBlockReason::PressureNotNormal { state: self.state });
+        }
+        if !self.is_warmed_up(cfg) {
+            return Err(BackfillBlockReason::Warmup);
+        }
+        if let Some(avail) = self.last_available_pct {
+            if avail < cfg.backfill.min_available_memory_pct {
+                return Err(BackfillBlockReason::LowAvailableMemory {
+                    available_pct: avail,
+                    min_pct: cfg.backfill.min_available_memory_pct,
+                });
+            }
+        }
+        if let Some(headroom) = self.last_headroom_gib {
+            if headroom < cfg.backfill.min_swap_headroom_gib {
+                return Err(BackfillBlockReason::LowSwapHeadroom {
+                    headroom_gib: headroom,
+                    min_gib: cfg.backfill.min_swap_headroom_gib,
+                });
+            }
+        }
+        if cfg.backfill.cpu_dwell_ms == 0 {
+            if let Some(util) = self.last_cpu_utilization {
+                if util > cfg.backfill.max_cpu_utilization {
+                    return Err(BackfillBlockReason::HighCpuUtilization {
+                        utilization: util,
+                        max: cfg.backfill.max_cpu_utilization,
+                    });
+                }
+            }
+            return Ok(());
+        }
+        match (self.last_cpu_utilization, self.cpu_low_since_ms) {
+            (Some(util), Some(since)) if util <= cfg.backfill.max_cpu_utilization => {
+                let elapsed = self.last_sample_ms.saturating_sub(since);
+                if elapsed >= cfg.backfill.cpu_dwell_ms {
+                    Ok(())
+                } else {
+                    Err(BackfillBlockReason::CpuDwellPending {
+                        elapsed_ms: elapsed,
+                        required_ms: cfg.backfill.cpu_dwell_ms,
+                    })
+                }
+            }
+            (Some(util), _) => Err(BackfillBlockReason::HighCpuUtilization {
+                utilization: util,
+                max: cfg.backfill.max_cpu_utilization,
+            }),
+            (None, _) => Err(BackfillBlockReason::CpuTelemetryUnavailable),
+        }
     }
 
     pub fn warmup_remaining_ms(&self, cfg: &PolicyConfig) -> u64 {
@@ -955,6 +1170,7 @@ impl ControllerState {
             decompress_mib_per_s: self.ewma.decompress_mib_per_s,
             swap_headroom_gib: self.last_headroom_gib,
             available_memory_pct: self.last_available_pct,
+            cpu_utilization: self.last_cpu_utilization,
             warmed_up: self.is_warmed_up(cfg),
             exit_condition: self.exit_condition(cfg),
         }
@@ -1271,6 +1487,16 @@ pub fn step(
         (prev.state, prev.since_ms, PendingTransition::None, None)
     };
 
+    let cpu_low_since_ms = if state == PressureState::Normal
+        && snap
+            .cpu_utilization
+            .is_some_and(|u| u <= cfg.backfill.max_cpu_utilization)
+    {
+        prev.cpu_low_since_ms.or(Some(now))
+    } else {
+        None
+    };
+
     ControllerState {
         state,
         since_ms,
@@ -1281,6 +1507,8 @@ pub fn step(
         ewma,
         last_counters: Some(CounterSnapshot::from_telemetry(snap)),
         last_load_avg_1m: snap.load_avg_1m,
+        last_cpu_utilization: snap.cpu_utilization,
+        cpu_low_since_ms,
         last_headroom_gib: headroom_gib,
         last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
         pending,
@@ -1331,9 +1559,14 @@ impl fmt::Display for AdmissionBlockReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceBudget {
     pub heavy_slot_limit: usize,
+    pub primary_slot_limit: usize,
+    pub backfill_slot_limit: usize,
     pub jobserver_token_target: usize,
+    pub primary_fifo_tokens: usize,
+    pub backfill_fifo_tokens: usize,
     pub recommended_qos: QosTier,
     pub admission_block_reason: Option<AdmissionBlockReason>,
+    pub backfill_block_reason: Option<String>,
 }
 
 /// Pure function computing the current resource budget from controller state and policy.
@@ -1412,11 +1645,46 @@ pub fn compute_budget(
 
     let recommended_qos = state_qos;
 
+    let primary_slot_limit = if heavy_slot_limit == 0 {
+        0
+    } else if controller.state == PressureState::Normal {
+        policy.backfill.primary_slots.min(heavy_slot_limit).max(1)
+    } else {
+        heavy_slot_limit
+    };
+
+    let backfill_capacity = heavy_slot_limit.saturating_sub(primary_slot_limit);
+    let (backfill_slot_limit, backfill_block_reason) =
+        if backfill_capacity == 0 || policy.backfill.backfill_slots == 0 {
+            (0, None)
+        } else {
+            match controller.backfill_eligible(policy) {
+                Ok(()) => (policy.backfill.backfill_slots.min(backfill_capacity), None),
+                Err(reason) => (0, Some(reason.to_string())),
+            }
+        };
+
+    let primary_fifo_tokens = jobserver_token_target.saturating_sub(1).max(1);
+    let backfill_fifo_tokens = if controller.state == PressureState::Normal {
+        let e_base = topology.efficiency_cores.saturating_sub(1).max(1);
+        match cap_override.jobserver_tokens {
+            Some(override_tokens) => override_tokens.saturating_sub(1).max(1).min(e_base),
+            None => e_base,
+        }
+    } else {
+        1
+    };
+
     ResourceBudget {
         heavy_slot_limit,
+        primary_slot_limit,
+        backfill_slot_limit,
         jobserver_token_target,
+        primary_fifo_tokens,
+        backfill_fifo_tokens,
         recommended_qos,
         admission_block_reason: block_reason,
+        backfill_block_reason,
     }
 }
 
@@ -1442,9 +1710,15 @@ pub struct Holder {
     pub acquired_at_ms: u64,
     pub qos: QosTier,
     #[serde(default)]
+    pub role: SlotRole,
+    #[serde(default)]
     pub priority_class: PriorityClass,
     #[serde(default)]
     pub task_epoch_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fifo_path: Option<String>,
 }
 
 /// A queued command admission request ordered by priority class, task epoch, enqueue time, and ID.
@@ -1458,6 +1732,8 @@ pub struct QueuedRequest {
     pub priority_class: PriorityClass,
     #[serde(default)]
     pub task_epoch_ms: u64,
+    #[serde(default = "default_true")]
+    pub allow_backfill: bool,
 }
 
 /// Effective priority rank after applying configurable anti-starvation aging.
@@ -1495,9 +1771,18 @@ pub fn queue_sort_key(
 pub enum GateEvent {
     Grant {
         id: u64,
+        role: SlotRole,
         qos: QosTier,
         active_slots: usize,
         slot_limit: usize,
+        fifo_tokens: usize,
+    },
+    Promote {
+        id: u64,
+        pid: u32,
+        child_pid: Option<u32>,
+        qos: QosTier,
+        fifo_tokens: usize,
     },
     NotifyQueued {
         id: u64,
@@ -1747,14 +2032,19 @@ impl GateState {
             command: req.command,
             acquired_at_ms: req.enqueued_at_ms,
             qos: QosTier::Background,
+            role: SlotRole::Idle,
             priority_class: PriorityClass::Idle,
             task_epoch_ms: req.task_epoch_ms,
+            child_pid: None,
+            fifo_path: None,
         });
         let event = GateEvent::Grant {
             id: req.id,
+            role: SlotRole::Idle,
             qos: QosTier::Background,
             active_slots: 1,
             slot_limit: 1,
+            fifo_tokens: 1,
         };
         (next, Ok(event))
     }
@@ -1847,7 +2137,10 @@ impl GateState {
 
         let budget_changed = prev_budget.is_none_or(|prev| {
             prev.heavy_slot_limit != budget.heavy_slot_limit
+                || prev.primary_slot_limit != budget.primary_slot_limit
+                || prev.backfill_slot_limit != budget.backfill_slot_limit
                 || prev.admission_block_reason != budget.admission_block_reason
+                || prev.backfill_block_reason != budget.backfill_block_reason
         });
 
         if (!events.is_empty() || budget_changed) && !admitted_state.queue.is_empty() {
@@ -1864,6 +2157,24 @@ impl GateState {
         next
     }
 
+    /// Pure transition: record the spawned child PID for an active holder.
+    pub fn set_holder_child_pid(&self, id: u64, child_pid: u32) -> Self {
+        let mut next = self.clone();
+        if let Some(holder) = next.active_holders.iter_mut().find(|h| h.id == id) {
+            holder.child_pid = Some(child_pid);
+        }
+        next
+    }
+
+    /// Pure transition: record the per-slot FIFO path for an active holder.
+    pub fn set_holder_fifo_path(&self, id: u64, fifo_path: String) -> Self {
+        let mut next = self.clone();
+        if let Some(holder) = next.active_holders.iter_mut().find(|h| h.id == id) {
+            holder.fifo_path = Some(fifo_path);
+        }
+        next
+    }
+
     fn drain_admissible(
         mut self,
         budget: &ResourceBudget,
@@ -1873,7 +2184,46 @@ impl GateState {
         self.queue
             .sort_by_key(|req| queue_sort_key(req, now_ms, priority));
         let mut events = Vec::new();
-        while self.active_holders.len() < budget.heavy_slot_limit && !self.queue.is_empty() {
+
+        let mut active_primary = self
+            .active_holders
+            .iter()
+            .filter(|h| h.role == SlotRole::Primary)
+            .count();
+        let mut active_backfill = self
+            .active_holders
+            .iter()
+            .filter(|h| h.role == SlotRole::Backfill)
+            .count();
+
+        // 1. Live promotion: if a primary slot opened while a backfill job is running,
+        // promote the oldest backfill holder to primary immediately.
+        while active_primary < budget.primary_slot_limit {
+            let Some(holder) = self
+                .active_holders
+                .iter_mut()
+                .find(|h| h.role == SlotRole::Backfill)
+            else {
+                break;
+            };
+            holder.role = SlotRole::Primary;
+            holder.qos = budget.recommended_qos;
+            active_primary += 1;
+            active_backfill = active_backfill.saturating_sub(1);
+            events.push(GateEvent::Promote {
+                id: holder.id,
+                pid: holder.pid,
+                child_pid: holder.child_pid,
+                qos: budget.recommended_qos,
+                fifo_tokens: budget.primary_fifo_tokens,
+            });
+        }
+
+        // 2. Admit queued jobs into available primary slots in strict priority order.
+        while active_primary < budget.primary_slot_limit
+            && self.active_holders.len() < budget.heavy_slot_limit
+            && !self.queue.is_empty()
+        {
             let req = self.queue.remove(0);
             let holder = Holder {
                 id: req.id,
@@ -1881,17 +2231,56 @@ impl GateState {
                 command: req.command,
                 acquired_at_ms: now_ms.max(req.enqueued_at_ms),
                 qos: budget.recommended_qos,
+                role: SlotRole::Primary,
                 priority_class: req.priority_class,
                 task_epoch_ms: req.task_epoch_ms,
+                child_pid: None,
+                fifo_path: None,
             };
             self.active_holders.push(holder);
+            active_primary += 1;
             events.push(GateEvent::Grant {
                 id: req.id,
+                role: SlotRole::Primary,
                 qos: budget.recommended_qos,
                 active_slots: self.active_holders.len(),
                 slot_limit: budget.heavy_slot_limit,
+                fifo_tokens: budget.primary_fifo_tokens,
             });
         }
+
+        // 3. Admit eligible (`allow_backfill == true`) queued jobs into available backfill slots.
+        while active_backfill < budget.backfill_slot_limit
+            && self.active_holders.len() < budget.heavy_slot_limit
+        {
+            let Some(idx) = self.queue.iter().position(|req| req.allow_backfill) else {
+                break;
+            };
+            let req = self.queue.remove(idx);
+            let holder = Holder {
+                id: req.id,
+                pid: req.pid,
+                command: req.command,
+                acquired_at_ms: now_ms.max(req.enqueued_at_ms),
+                qos: QosTier::Background,
+                role: SlotRole::Backfill,
+                priority_class: req.priority_class,
+                task_epoch_ms: req.task_epoch_ms,
+                child_pid: None,
+                fifo_path: None,
+            };
+            self.active_holders.push(holder);
+            active_backfill += 1;
+            events.push(GateEvent::Grant {
+                id: req.id,
+                role: SlotRole::Backfill,
+                qos: QosTier::Background,
+                active_slots: self.active_holders.len(),
+                slot_limit: budget.heavy_slot_limit,
+                fifo_tokens: budget.backfill_fifo_tokens,
+            });
+        }
+
         (self, events)
     }
 
@@ -2315,6 +2704,7 @@ mod tests {
             swap_used_bytes: 23_470 * 1024 * 1024,
             swap_total_bytes: 24_576 * 1024 * 1024,
             load_avg_1m: 9.5,
+            cpu_utilization: None,
             page_size_bytes: 16_384,
             raw_pressure_level: 2,
             memorystatus_level: Some(36),
@@ -2359,6 +2749,7 @@ mod tests {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
         cfg.sampling.warmup_ms = 0;
+        cfg.backfill.cpu_dwell_ms = 0;
         cfg.hysteresis.escalate_after = HysteresisDurations {
             elevated_ms: 0,
             pressured_ms: 0,
@@ -2396,6 +2787,7 @@ mod tests {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
         cfg.sampling.warmup_ms = 0;
+        cfg.backfill.cpu_dwell_ms = 0;
         cfg.hysteresis.escalate_after = HysteresisDurations {
             elevated_ms: 0,
             pressured_ms: 0,
@@ -2508,6 +2900,7 @@ mod tests {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
         cfg.sampling.warmup_ms = 0;
+        cfg.backfill.cpu_dwell_ms = 0;
         cfg.hysteresis.escalate_after = HysteresisDurations {
             elevated_ms: 0,
             pressured_ms: 0,
@@ -2531,6 +2924,7 @@ mod tests {
             enqueued_at_ms: id * 100,
             priority_class: PriorityClass::Normal,
             task_epoch_ms: id * 100,
+            allow_backfill: true,
         };
 
         let (state, ev1) = state.enqueue(req(1), &nom_budget);
@@ -2658,8 +3052,11 @@ mod tests {
             command: "bg-task".to_string(),
             acquired_at_ms: 1000,
             qos: QosTier::Background,
+            role: SlotRole::Idle,
             priority_class: PriorityClass::Idle,
             task_epoch_ms: 1000,
+            child_pid: None,
+            fifo_path: None,
         };
         assert_eq!(
             evaluate_idle_admission(
@@ -2760,9 +3157,14 @@ mod tests {
     fn gate_state_single_flight_idle_acquire_and_release() {
         let budget = ResourceBudget {
             heavy_slot_limit: 2,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 1,
             jobserver_token_target: 6,
+            primary_fifo_tokens: 5,
+            backfill_fifo_tokens: 3,
             recommended_qos: QosTier::Utility,
             admission_block_reason: None,
+            backfill_block_reason: None,
         };
         let idle_snap = IdleTelemetrySnapshot {
             human_idle: HumanIdleReading::Idle {
@@ -2784,6 +3186,7 @@ mod tests {
             enqueued_at_ms: 5000,
             priority_class: PriorityClass::Idle,
             task_epoch_ms: 5000,
+            allow_backfill: false,
         };
         let (state, res1) =
             state.try_acquire_idle(req1, PressureState::Normal, &budget, &idle_snap, &idle_req);
@@ -2791,9 +3194,11 @@ mod tests {
             res1,
             Ok(GateEvent::Grant {
                 id: 10,
+                role: SlotRole::Idle,
                 qos: QosTier::Background,
                 active_slots: 1,
                 slot_limit: 1,
+                fifo_tokens: 1,
             })
         ));
         assert!(state.active_idle_holder.is_some());
@@ -2807,6 +3212,7 @@ mod tests {
             enqueued_at_ms: 5001,
             priority_class: PriorityClass::Idle,
             task_epoch_ms: 5001,
+            allow_backfill: false,
         };
         let (state, res2) = state.try_acquire_idle(
             req2.clone(),
@@ -2836,9 +3242,14 @@ mod tests {
     fn priority_queue_orders_by_class_then_task_epoch_then_enqueue_then_id() {
         let budget_one = ResourceBudget {
             heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
             jobserver_token_target: 6,
+            primary_fifo_tokens: 5,
+            backfill_fifo_tokens: 1,
             recommended_qos: QosTier::Utility,
             admission_block_reason: None,
+            backfill_block_reason: None,
         };
         let policy = PriorityPolicyConfig {
             aging_enabled: false,
@@ -2853,6 +3264,7 @@ mod tests {
             enqueued_at_ms: enq,
             priority_class: class,
             task_epoch_ms: epoch,
+            allow_backfill: true,
         };
 
         // Occupy the single slot with id 1.
@@ -2942,9 +3354,14 @@ mod tests {
     fn anti_starvation_aging_promotes_waiting_batch_above_newer_normal() {
         let budget_one = ResourceBudget {
             heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
             jobserver_token_target: 6,
+            primary_fifo_tokens: 5,
+            backfill_fifo_tokens: 1,
             recommended_qos: QosTier::Utility,
             admission_block_reason: None,
+            backfill_block_reason: None,
         };
         let policy = PriorityPolicyConfig {
             aging_enabled: true,
@@ -2961,6 +3378,7 @@ mod tests {
                 enqueued_at_ms: 1_000,
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: 1_000,
+                allow_backfill: true,
             },
             &budget_one,
             1_000,
@@ -2975,6 +3393,7 @@ mod tests {
                 enqueued_at_ms: 1_000,
                 priority_class: PriorityClass::Batch,
                 task_epoch_ms: 1_000,
+                allow_backfill: true,
             },
             &budget_one,
             1_000,
@@ -2989,6 +3408,7 @@ mod tests {
                 enqueued_at_ms: 61_000,
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: 61_000,
+                allow_backfill: true,
             },
             &budget_one,
             61_000,
@@ -3005,5 +3425,203 @@ mod tests {
         );
         assert_eq!(state.active_holders[0].id, 2);
         assert_eq!(state.queue[0].id, 3);
+    }
+
+    #[test]
+    fn cpu_utilization_delta_handles_normal_zero_and_wrap() {
+        let prev = CpuTicks {
+            user: 100,
+            system: 50,
+            nice: 10,
+            idle: 840,
+        };
+        let curr = CpuTicks {
+            user: 130,
+            system: 70,
+            nice: 10,
+            idle: 890,
+        };
+        // d_active = 30 + 20 = 50, d_idle = 50, d_total = 100 -> 0.5
+        let util = compute_cpu_utilization(prev, curr).expect("valid delta");
+        assert!((util - 0.5).abs() < 1e-9, "got {util}");
+
+        // Zero delta returns None.
+        assert_eq!(compute_cpu_utilization(curr, curr), None);
+
+        // Counter wrap / regression returns None.
+        let wrapped = CpuTicks { user: 5, ..curr };
+        assert_eq!(compute_cpu_utilization(curr, wrapped), None);
+
+        // 100% busy and 0% busy bounds.
+        let all_busy = CpuTicks { user: 230, ..curr };
+        assert!((compute_cpu_utilization(curr, all_busy).unwrap() - 1.0).abs() < 1e-9);
+        let all_idle = CpuTicks { idle: 990, ..curr };
+        assert!((compute_cpu_utilization(curr, all_idle).unwrap() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn backfill_hysteresis_requires_low_cpu_dwell_and_memory_headroom() {
+        let topo = sample_topology(); // 8P + 4E = 12 cores
+        let mut cfg = PolicyConfig::default();
+        cfg.sampling.warmup_ms = 0;
+        cfg.backfill.max_cpu_utilization = 0.70;
+        cfg.backfill.cpu_dwell_ms = 4_000;
+        cfg.backfill.min_available_memory_pct = 25.0;
+        cfg.backfill.min_swap_headroom_gib = 24.0;
+
+        // Start with high CPU (85%) -> backfill closed.
+        let mut snap = nominal_telemetry(1_000);
+        snap.cpu_utilization = Some(0.85);
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        assert!(matches!(
+            ctrl.backfill_eligible(&cfg),
+            Err(BackfillBlockReason::HighCpuUtilization { .. })
+        ));
+        let b = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b.primary_slot_limit, 1);
+        assert_eq!(b.backfill_slot_limit, 0);
+
+        // CPU drops to 40% at t=2_000 -> dwell starts, still pending at t=4_000 (2s < 4s).
+        snap.timestamp_ms = 2_000;
+        snap.cpu_utilization = Some(0.40);
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        snap.timestamp_ms = 4_000;
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        assert!(matches!(
+            ctrl.backfill_eligible(&cfg),
+            Err(BackfillBlockReason::CpuDwellPending {
+                elapsed_ms: 2_000,
+                required_ms: 4_000
+            })
+        ));
+
+        // Brief spike to 80% at t=5_000 resets dwell timer!
+        snap.timestamp_ms = 5_000;
+        snap.cpu_utilization = Some(0.80);
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        assert!(ctrl.cpu_low_since_ms.is_none());
+
+        // Drop back to 40% at t=6_000; by t=10_000 (4s dwell) backfill opens!
+        snap.timestamp_ms = 6_000;
+        snap.cpu_utilization = Some(0.40);
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        snap.timestamp_ms = 10_000;
+        let ctrl = step(&ctrl, &snap, &topo, &cfg);
+        assert_eq!(ctrl.backfill_eligible(&cfg), Ok(()));
+        let b = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b.primary_slot_limit, 1);
+        assert_eq!(b.backfill_slot_limit, 1);
+        assert_eq!(b.primary_fifo_tokens, 9); // 12 - 2 - 1 = 9
+        assert_eq!(b.backfill_fifo_tokens, 3); // 4 E-cores - 1 = 3
+
+        // Low available memory blocks backfill even with low CPU.
+        snap.timestamp_ms = 11_000;
+        snap.memorystatus_level = Some(20);
+        let ctrl_low_mem = step(&ctrl, &snap, &topo, &cfg);
+        assert!(matches!(
+            ctrl_low_mem.backfill_eligible(&cfg),
+            Err(BackfillBlockReason::LowAvailableMemory { .. })
+        ));
+        let b_low = compute_budget(&topo, &ctrl_low_mem, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b_low.backfill_slot_limit, 0);
+    }
+
+    #[test]
+    fn allow_backfill_false_blocks_backfill_and_promotion_resizes_fifo() {
+        let topo = sample_topology();
+        let mut cfg = PolicyConfig::default();
+        cfg.sampling.warmup_ms = 0;
+        cfg.backfill.cpu_dwell_ms = 0;
+        cfg.hysteresis.escalate_after = HysteresisDurations {
+            elevated_ms: 0,
+            pressured_ms: 0,
+            critical_ms: 0,
+        };
+
+        let mut snap = nominal_telemetry(1_000);
+        snap.cpu_utilization = Some(0.30);
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        assert_eq!(budget.primary_slot_limit, 1);
+        assert_eq!(budget.backfill_slot_limit, 1);
+        assert_eq!(budget.primary_fifo_tokens, 9);
+        assert_eq!(budget.backfill_fifo_tokens, 3);
+
+        let make_req = |id: u64, cmd: &str, allow_backfill: bool| QueuedRequest {
+            id,
+            pid: 3000 + id as u32,
+            command: cmd.to_string(),
+            enqueued_at_ms: 1_000 + id,
+            priority_class: PriorityClass::Normal,
+            task_epoch_ms: 1_000 + id,
+            allow_backfill,
+        };
+
+        // Job 1 takes primary slot.
+        let state = GateState::new();
+        let (state, ev1) = state.enqueue(make_req(1, "cargo build", true), &budget);
+        assert!(matches!(
+            ev1.as_slice(),
+            [GateEvent::Grant {
+                id: 1,
+                role: SlotRole::Primary,
+                qos: QosTier::Utility,
+                fifo_tokens: 9,
+                ..
+            }]
+        ));
+
+        // Job 2 (`nix build`, allow_backfill = false) MUST NOT backfill; stays queued!
+        let (state, ev2) = state.enqueue(make_req(2, "nix build", false), &budget);
+        assert!(matches!(
+            ev2.as_slice(),
+            [GateEvent::NotifyQueued {
+                id: 2,
+                position: 1,
+                ..
+            }]
+        ));
+        assert_eq!(state.active_holders.len(), 1);
+
+        // Job 3 (`cargo test`, allow_backfill = true) backfills on E-cores!
+        let (state, ev3) = state.enqueue(make_req(3, "cargo test", true), &budget);
+        assert!(matches!(
+            ev3.as_slice(),
+            [GateEvent::Grant {
+                id: 3,
+                role: SlotRole::Backfill,
+                qos: QosTier::Background,
+                fifo_tokens: 3,
+                ..
+            }]
+        ));
+        let state = state.set_holder_child_pid(3, 9999);
+
+        // When primary (job 1) exits, running backfill (job 3) promotes live to Primary!
+        let (state, ev_rel) = state.release(1, &budget);
+        assert!(ev_rel.iter().any(|e| matches!(
+            e,
+            GateEvent::Promote {
+                id: 3,
+                pid: 3003,
+                child_pid: Some(9999),
+                qos: QosTier::Utility,
+                fifo_tokens: 9,
+            }
+        )));
+        assert_eq!(state.active_holders.len(), 1);
+        assert_eq!(state.active_holders[0].id, 3);
+        assert_eq!(state.active_holders[0].role, SlotRole::Primary);
+        // Job 2 (`nix build`, allow_backfill = false) remains queued until primary exits.
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].id, 2);
+
+        // Pressure escalation shrinks backfill_fifo_tokens to 1 immediately!
+        snap.timestamp_ms = 2_000;
+        snap.thermal_state = ThermalState::Fair; // Elevated
+        let ctrl_elev = step(&ctrl, &snap, &topo, &cfg);
+        let budget_elev = compute_budget(&topo, &ctrl_elev, &cfg, &CapOverride::default(), 1, None);
+        assert_eq!(budget_elev.backfill_slot_limit, 0);
+        assert_eq!(budget_elev.backfill_fifo_tokens, 1);
     }
 }

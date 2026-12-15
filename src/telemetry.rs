@@ -1,8 +1,11 @@
 use crate::config::DEFAULT_BUILD_PROCESS_NAMES;
-use crate::core::{HardwareTopology, MemoryPressure, TelemetrySnapshot, ThermalState};
+use crate::core::{
+    CpuTicks, HardwareTopology, MemoryPressure, TelemetrySnapshot, ThermalState,
+    compute_cpu_utilization,
+};
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Trait abstracting OS telemetry so tests can inject deterministic synthetic snapshots
@@ -47,6 +50,41 @@ pub fn pressure_from_raw_level(raw: u64) -> MemoryPressure {
     }
 }
 
+/// Pure parser for Linux `/proc/stat` aggregate `cpu ` tick counters.
+pub fn parse_proc_stat_cpu(content: &str) -> Option<CpuTicks> {
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let mut parts = line.split_whitespace();
+    let _label = parts.next()?;
+    let user: u64 = parts.next()?.parse().ok()?;
+    let nice: u64 = parts.next()?.parse().ok()?;
+    let system_base: u64 = parts.next()?.parse().ok()?;
+    let idle_base: u64 = parts.next()?.parse().ok()?;
+    let iowait: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let irq: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let softirq: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let steal: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    Some(CpuTicks {
+        user,
+        nice,
+        system: system_base
+            .saturating_add(irq)
+            .saturating_add(softirq)
+            .saturating_add(steal),
+        idle: idle_base.saturating_add(iowait),
+    })
+}
+
+fn update_cpu_utilization(
+    prev_slot: &Mutex<Option<CpuTicks>>,
+    curr: Option<CpuTicks>,
+) -> Option<f64> {
+    let curr = curr?;
+    let mut guard = prev_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let util = guard.and_then(|prev| compute_cpu_utilization(prev, curr));
+    *guard = Some(curr);
+    util
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -58,7 +96,11 @@ mod platform {
     use libproc::processes::{ProcFilter, pids_by_type};
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::message::mach_msg_type_number_t;
+    use mach2::port::mach_port_t;
+    use mach2::traps::mach_task_self;
+    use mach2::vm::mach_vm_deallocate;
     use mach2::vm_page_size::vm_page_size;
+    use mach2::vm_types::{integer_t, mach_vm_address_t, mach_vm_size_t, natural_t};
     use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
     use std::ffi::{CString, c_void};
     use sysctl::{Ctl, CtlValue, Sysctl};
@@ -110,6 +152,7 @@ mod platform {
         topology: HardwareTopology,
         sysctl: Arc<dyn SysctlReader>,
         pressure_level: Arc<AtomicU8>,
+        prev_cpu_ticks: Mutex<Option<CpuTicks>>,
         build_process_names: HashSet<String>,
         // Keeps the GCD queue and dispatch source alive for the daemon's lifetime.
         _pressure_watcher: Option<MemoryPressureWatcher>,
@@ -205,6 +248,7 @@ mod platform {
                 topology,
                 sysctl,
                 pressure_level,
+                prev_cpu_ticks: Mutex::new(read_cpu_ticks()),
                 build_process_names: default_build_process_set(),
                 _pressure_watcher: watcher,
             }
@@ -268,6 +312,7 @@ mod platform {
             let (swap_used_bytes, swap_total_bytes) = read_swap_usage(self.sysctl.as_ref());
             let thermal_state = read_thermal_state();
             let load_avg_1m = read_load_avg_1m();
+            let cpu_utilization = update_cpu_utilization(&self.prev_cpu_ticks, read_cpu_ticks());
 
             // Always re-read the sysctl so a missed/coalesced GCD NORMAL event never sticks WARN.
             let (raw_pressure_level, memory_pressure) =
@@ -317,6 +362,7 @@ mod platform {
                 swap_used_bytes,
                 swap_total_bytes,
                 load_avg_1m,
+                cpu_utilization,
                 page_size_bytes: vm.page_size_bytes,
                 raw_pressure_level,
                 memorystatus_level,
@@ -476,6 +522,74 @@ mod platform {
         let count = unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) };
         if count >= 1 { loads[0] } else { 0.0 }
     }
+
+    /// Sample aggregate host CPU ticks via Mach `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`
+    /// and cleanly `mach_vm_deallocate` the returned Mach buffer.
+    pub(super) fn read_cpu_ticks() -> Option<CpuTicks> {
+        const PROCESSOR_CPU_LOAD_INFO: libc::c_int = 2;
+        const CPU_STATE_USER: usize = 0;
+        const CPU_STATE_SYSTEM: usize = 1;
+        const CPU_STATE_IDLE: usize = 2;
+        const CPU_STATE_NICE: usize = 3;
+        const CPU_STATE_MAX: usize = 4;
+
+        extern "C" {
+            fn mach_host_self() -> mach_port_t;
+            fn host_processor_info(
+                host: mach_port_t,
+                flavor: libc::c_int,
+                out_processor_count: *mut natural_t,
+                out_processor_info: *mut *mut integer_t,
+                out_processor_info_cnt: *mut mach_msg_type_number_t,
+            ) -> mach2::kern_return::kern_return_t;
+        }
+
+        let mut processor_count: natural_t = 0;
+        let mut cpu_info: *mut integer_t = std::ptr::null_mut();
+        let mut cpu_info_cnt: mach_msg_type_number_t = 0;
+
+        let kr = unsafe {
+            host_processor_info(
+                mach_host_self(),
+                PROCESSOR_CPU_LOAD_INFO,
+                &mut processor_count,
+                &mut cpu_info,
+                &mut cpu_info_cnt,
+            )
+        };
+        if kr != KERN_SUCCESS || cpu_info.is_null() {
+            return None;
+        }
+
+        let total_ints = cpu_info_cnt as usize;
+        let slice = unsafe { std::slice::from_raw_parts(cpu_info, total_ints) };
+        let cpus = (processor_count as usize).min(total_ints / CPU_STATE_MAX);
+
+        let mut ticks = CpuTicks::default();
+        for cpu in 0..cpus {
+            let base = cpu * CPU_STATE_MAX;
+            ticks.user = ticks
+                .user
+                .saturating_add(u64::from(slice[base + CPU_STATE_USER] as u32));
+            ticks.system = ticks
+                .system
+                .saturating_add(u64::from(slice[base + CPU_STATE_SYSTEM] as u32));
+            ticks.idle = ticks
+                .idle
+                .saturating_add(u64::from(slice[base + CPU_STATE_IDLE] as u32));
+            ticks.nice = ticks
+                .nice
+                .saturating_add(u64::from(slice[base + CPU_STATE_NICE] as u32));
+        }
+
+        let alloc_bytes = (total_ints * std::mem::size_of::<integer_t>()) as mach_vm_size_t;
+        unsafe {
+            let _ =
+                mach_vm_deallocate(mach_task_self(), cpu_info as mach_vm_address_t, alloc_bytes);
+        }
+
+        Some(ticks)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -504,7 +618,13 @@ mod platform {
         topology: HardwareTopology,
         sysctl: Arc<dyn SysctlReader>,
         pressure_level: Arc<AtomicU8>,
+        prev_cpu_ticks: Mutex<Option<CpuTicks>>,
         build_process_names: HashSet<String>,
+    }
+
+    fn read_proc_stat_ticks() -> Option<CpuTicks> {
+        let content = std::fs::read_to_string("/proc/stat").ok()?;
+        parse_proc_stat_cpu(&content)
     }
 
     impl NativeTelemetry {
@@ -528,6 +648,7 @@ mod platform {
                 },
                 sysctl,
                 pressure_level: Arc::new(AtomicU8::new(0)),
+                prev_cpu_ticks: Mutex::new(read_proc_stat_ticks()),
                 build_process_names: default_build_process_set(),
             }
         }
@@ -561,11 +682,14 @@ mod platform {
                 .read_u64("kern.memorystatus_vm_pressure_level")
                 .unwrap_or(1);
             let memory_pressure = pressure_from_raw_level(raw_pressure_level);
+            let cpu_utilization =
+                update_cpu_utilization(&self.prev_cpu_ticks, read_proc_stat_ticks());
             TelemetrySnapshot {
                 timestamp_ms: now_ms(),
                 memory_pressure,
                 thermal_state: ThermalState::Nominal,
                 load_avg_1m: if count >= 1 { loads[0] } else { 0.0 },
+                cpu_utilization,
                 raw_pressure_level,
                 memorystatus_level: self.sysctl.read_u64("kern.memorystatus_level"),
                 swapfile_cnt: self
@@ -671,5 +795,32 @@ mod tests {
         assert_eq!(snap.swapfile_limit, 100);
         assert_eq!(snap.swapfile_size_max, 1024 * 1024 * 1024);
         assert_eq!(snap.vm_volume_free_bytes, 176 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_proc_stat_cpu_parses_standard_and_malformed_lines() {
+        let sample = "cpu  1000 50 300 5000 20 10 5 2 0 0\ncpu0 500 25 150 2500 10 5 2 1 0 0\n";
+        let ticks = parse_proc_stat_cpu(sample).expect("should parse /proc/stat cpu line");
+        assert_eq!(ticks.user, 1000);
+        assert_eq!(ticks.nice, 50);
+        assert_eq!(ticks.system, 300 + 10 + 5 + 2);
+        assert_eq!(ticks.idle, 5000 + 20);
+        assert_eq!(parse_proc_stat_cpu("intr 12345\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mach_cpu_utilization_samples_within_unit_interval() {
+        let telemetry =
+            NativeTelemetry::with_sysctl_reader(Arc::new(FakeSysctlReader::new()), None, false);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let snap = telemetry.sample();
+        let util = snap
+            .cpu_utilization
+            .expect("expected live macOS Mach CPU utilization delta");
+        assert!(
+            (0.0..=1.0).contains(&util),
+            "cpu_utilization out of range: {util}"
+        );
     }
 }

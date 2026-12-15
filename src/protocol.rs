@@ -1,11 +1,15 @@
 use crate::core::{
     HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, PriorityClass,
-    QosTier, QueuedRequest, TelemetrySnapshot, ThermalState,
+    QosTier, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_SCHEMA_VERSION: u32 = 2;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Line-delimited JSON requests sent from CLI clients to the daemon over the Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +22,11 @@ pub enum ClientRequest {
         priority_class: PriorityClass,
         #[serde(default)]
         task_epoch_ms: Option<u64>,
+        #[serde(default = "default_true")]
+        allow_backfill: bool,
+    },
+    ReportChildPid {
+        pid: u32,
     },
     TryAcquireIdle {
         pid: u32,
@@ -49,9 +58,15 @@ pub enum ServerMessage {
     },
     Granted {
         slot_id: u64,
+        #[serde(default)]
+        role: SlotRole,
         qos: QosTier,
         active_slots: usize,
         slot_limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jobserver_fifo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fifo_tokens: Option<usize>,
     },
     Denied {
         reason: String,
@@ -73,6 +88,12 @@ pub enum ServerMessage {
 pub struct HeavySlotsStatus {
     pub active: usize,
     pub limit: usize,
+    #[serde(default)]
+    pub primary_limit: usize,
+    #[serde(default)]
+    pub backfill_limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_blocked_reason: Option<String>,
     pub queued: usize,
     pub cap_override: Option<usize>,
     pub holders: Vec<Holder>,

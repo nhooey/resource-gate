@@ -1,8 +1,9 @@
 use crate::core::{
-    Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig, HysteresisDurations,
-    LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
-    PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig,
-    StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
+    BackfillPolicyConfig, Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig,
+    HysteresisDurations, LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig,
+    PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig,
+    StarvationConfig, StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands,
+    ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -519,6 +520,71 @@ fn default_true() -> bool {
     true
 }
 
+fn default_primary_slots() -> usize {
+    1
+}
+
+fn default_backfill_slots() -> usize {
+    1
+}
+
+fn default_max_cpu_utilization() -> f64 {
+    0.70
+}
+
+fn default_cpu_dwell() -> Duration {
+    Duration::from_secs(4)
+}
+
+fn default_min_available_memory_pct() -> f64 {
+    25.0
+}
+
+fn default_min_swap_headroom_gib() -> f64 {
+    24.0
+}
+
+/// Configuration for two-role primary + hysteresis-gated backfill scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackfillSection {
+    #[serde(default = "default_primary_slots", alias = "primary-slots")]
+    pub primary_slots: usize,
+    #[serde(default = "default_backfill_slots", alias = "backfill-slots")]
+    pub backfill_slots: usize,
+    #[serde(default = "default_max_cpu_utilization", alias = "max-cpu-utilization")]
+    pub max_cpu_utilization: f64,
+    #[serde(
+        default = "default_cpu_dwell",
+        alias = "cpu-dwell",
+        with = "humantime_serde"
+    )]
+    pub cpu_dwell: Duration,
+    #[serde(
+        default = "default_min_available_memory_pct",
+        alias = "min-available-memory-pct"
+    )]
+    pub min_available_memory_pct: f64,
+    #[serde(
+        default = "default_min_swap_headroom_gib",
+        alias = "min-swap-headroom-gib"
+    )]
+    pub min_swap_headroom_gib: f64,
+}
+
+impl Default for BackfillSection {
+    fn default() -> Self {
+        Self {
+            primary_slots: default_primary_slots(),
+            backfill_slots: default_backfill_slots(),
+            max_cpu_utilization: default_max_cpu_utilization(),
+            cpu_dwell: default_cpu_dwell(),
+            min_available_memory_pct: default_min_available_memory_pct(),
+            min_swap_headroom_gib: default_min_swap_headroom_gib(),
+        }
+    }
+}
+
 /// Subcommand trigger pattern for a shimmed tool: either a single token (`"build"`, `"--build"`)
 /// or a multi-word sequence (`["flake", "check"]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,6 +754,7 @@ pub struct Config {
     pub thermal: ThermalSection,
     pub hysteresis: HysteresisSection,
     pub budget: BudgetSection,
+    pub backfill: BackfillSection,
     pub starvation: StarvationSection,
     pub priority: PrioritySection,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -706,6 +773,7 @@ impl Default for Config {
             thermal: ThermalSection::default(),
             hysteresis: HysteresisSection::default(),
             budget: BudgetSection::default(),
+            backfill: BackfillSection::default(),
             starvation: StarvationSection::default(),
             priority: PrioritySection::default(),
             shims: BTreeMap::new(),
@@ -868,6 +936,8 @@ impl Config {
         validate_state_budget("budget.pressured", self.budget.pressured)?;
         validate_state_budget("budget.critical", self.budget.critical)?;
 
+        validate_backfill(self.backfill)?;
+
         if self.starvation.states.contains(&PressureState::Critical) {
             return Err(ConfigError::Validation(
                 "starvation.states must not include critical".to_string(),
@@ -975,6 +1045,14 @@ impl Config {
                 aging_interval_ms: self.priority.aging_interval.as_millis() as u64,
                 max_aging_promotions: self.priority.max_aging_promotions,
             },
+            backfill: BackfillPolicyConfig {
+                primary_slots: self.backfill.primary_slots,
+                backfill_slots: self.backfill.backfill_slots,
+                max_cpu_utilization: self.backfill.max_cpu_utilization,
+                cpu_dwell_ms: self.backfill.cpu_dwell.as_millis() as u64,
+                min_available_memory_pct: self.backfill.min_available_memory_pct,
+                min_swap_headroom_gib: self.backfill.min_swap_headroom_gib,
+            },
         }
     }
 }
@@ -1002,6 +1080,34 @@ fn validate_lower_band(name: &str, band: BandSpec) -> Result<(), ConfigError> {
         return Err(ConfigError::Validation(format!(
             "{name}: exit ({}) must be strictly greater than enter ({})",
             band.exit, band.enter
+        )));
+    }
+    Ok(())
+}
+
+fn validate_backfill(backfill: BackfillSection) -> Result<(), ConfigError> {
+    if !backfill.max_cpu_utilization.is_finite()
+        || backfill.max_cpu_utilization <= 0.0
+        || backfill.max_cpu_utilization > 1.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "backfill.max_cpu_utilization ({}) must be in (0.0, 1.0]",
+            backfill.max_cpu_utilization
+        )));
+    }
+    if !backfill.min_available_memory_pct.is_finite()
+        || backfill.min_available_memory_pct < 0.0
+        || backfill.min_available_memory_pct > 100.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "backfill.min_available_memory_pct ({}) must be in [0.0, 100.0]",
+            backfill.min_available_memory_pct
+        )));
+    }
+    if !backfill.min_swap_headroom_gib.is_finite() || backfill.min_swap_headroom_gib < 0.0 {
+        return Err(ConfigError::Validation(format!(
+            "backfill.min_swap_headroom_gib ({}) must be >= 0.0",
+            backfill.min_swap_headroom_gib
         )));
     }
     Ok(())

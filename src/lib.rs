@@ -7,6 +7,7 @@ pub mod idle;
 pub mod jobserver;
 pub mod maintenance;
 pub mod paths;
+pub mod process_tree;
 pub mod protocol;
 pub mod shim;
 pub mod telemetry;

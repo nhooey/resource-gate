@@ -1,5 +1,5 @@
 use crate::config::{RoleArgsConfig, RoleEnvConfig};
-use crate::core::{IdleAdmissionRequest, PriorityClass, QosTier};
+use crate::core::{IdleAdmissionRequest, PriorityClass, QosTier, SlotRole};
 use crate::epoch::resolve_task_epoch;
 use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
@@ -100,6 +100,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             QosTier::Utility,
             true,
             None,
+            None,
         );
     }
 
@@ -119,7 +120,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             headless_is_idle: opts.headless_is_idle,
         };
         return match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
-            Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos)) => {
+            Ok(IdleAcquireOutcome::Granted(mut stream, slot_id, qos)) => {
                 let status_code = spawn_and_forward_signals(
                     &opts.command,
                     opts.arg0.as_deref(),
@@ -131,6 +132,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                         task_epoch_ms: None,
                         extra_env: Vec::new(),
                     }),
+                    Some(&mut stream),
                 )?;
                 drop(stream);
                 Ok(status_code)
@@ -156,38 +158,70 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
     let resolved_epoch_ms =
         resolve_task_epoch(opts.task_epoch_ms, &opts.ancestor_stop_list, now_ms());
 
-    let (held_stream, slot_id, qos, role) = match acquire_slot(
-        &opts.socket_path,
-        &command_summary,
-        opts.class,
-        resolved_epoch_ms,
-    ) {
-        Ok((stream, slot_id, qos)) => (Some(stream), Some(slot_id), qos, "primary"),
-        Err(err) if is_permission_denied(&err) => {
-            eprintln!(
-                "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
-                opts.socket_path.display()
-            );
-            (None, None, QosTier::Utility, "direct")
-        }
-        Err(err) => {
-            eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
-            (None, None, QosTier::Utility, "direct")
-        }
-    };
+    let (mut held_stream, slot_id, spawn_qos, role_str, granted_fifo, granted_fifo_tokens) =
+        match acquire_slot(
+            &opts.socket_path,
+            &command_summary,
+            opts.class,
+            resolved_epoch_ms,
+            opts.allow_backfill,
+        ) {
+            Ok(acquired) => {
+                let role_str = match acquired.role {
+                    SlotRole::Primary => "primary",
+                    SlotRole::Backfill => "backfill",
+                    SlotRole::Idle => "idle",
+                };
+                // Backfill PRIO_DARWIN_BG is enforced and cleared live by the unsandboxed daemon;
+                // spawn under Utility so sandbox-exec does not EPERM on `taskpolicy -b`.
+                let spawn_qos = if acquired.role == SlotRole::Backfill {
+                    QosTier::Utility
+                } else {
+                    acquired.qos
+                };
+                (
+                    Some(acquired.stream),
+                    Some(acquired.slot_id),
+                    spawn_qos,
+                    role_str,
+                    acquired.jobserver_fifo,
+                    acquired.fifo_tokens,
+                )
+            }
+            Err(err) if is_permission_denied(&err) => {
+                eprintln!(
+                    "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
+                    opts.socket_path.display()
+                );
+                (None, None, QosTier::Utility, "direct", None, None)
+            }
+            Err(err) => {
+                eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
+                (None, None, QosTier::Utility, "direct", None, None)
+            }
+        };
 
     let mut effective_command = opts.command.clone();
     let mut extra_env = Vec::new();
     if let Some(ref overrides) = opts.role_overrides {
-        let extra_args = resolve_role_args(&overrides.args_by_role, role, overrides.slots);
+        let effective_slots = granted_fifo_tokens
+            .map(|t| t.saturating_add(1))
+            .unwrap_or(overrides.slots)
+            .max(1);
+        let extra_args = resolve_role_args(&overrides.args_by_role, role_str, effective_slots);
         effective_command.extend(extra_args);
         extra_env.extend(resolve_role_env(
             &overrides.env_by_role,
-            role,
-            overrides.slots,
+            role_str,
+            effective_slots,
         ));
-        if role != "direct" {
-            if let Some(ref fifo) = overrides.jobserver_fifo {
+        if role_str != "direct" {
+            let effective_fifo = if overrides.jobserver_fifo.is_some() {
+                granted_fifo.as_ref().or(overrides.jobserver_fifo.as_ref())
+            } else {
+                None
+            };
+            if let Some(fifo) = effective_fifo {
                 if fifo.exists() {
                     for var in ["MAKEFLAGS", "CARGO_MAKEFLAGS"] {
                         if !extra_env.iter().any(|(k, _)| k == var) {
@@ -203,14 +237,15 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
     let status_code = spawn_and_forward_signals(
         &effective_command,
         opts.arg0.as_deref(),
-        qos,
+        spawn_qos,
         opts.no_taskpolicy,
         Some(SlotEnv {
             slot_id,
-            role,
+            role: role_str,
             task_epoch_ms: Some(resolved_epoch_ms),
             extra_env,
         }),
+        held_stream.as_mut(),
     )?;
     // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
     drop(held_stream);
@@ -264,18 +299,29 @@ fn try_acquire_idle_slot(
     }
 }
 
+struct AcquiredSlot {
+    stream: UnixStream,
+    slot_id: u64,
+    role: SlotRole,
+    qos: QosTier,
+    jobserver_fifo: Option<PathBuf>,
+    fifo_tokens: Option<usize>,
+}
+
 fn acquire_slot(
     socket_path: &Path,
     command_summary: &str,
     priority_class: PriorityClass,
     task_epoch_ms: u64,
-) -> io::Result<(UnixStream, u64, QosTier)> {
+    allow_backfill: bool,
+) -> io::Result<AcquiredSlot> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
         pid: std::process::id(),
         command: command_summary.to_string(),
         priority_class,
         task_epoch_ms: Some(task_epoch_ms),
+        allow_backfill,
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -301,7 +347,23 @@ fn acquire_slot(
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         match msg {
-            ServerMessage::Granted { slot_id, qos, .. } => return Ok((stream, slot_id, qos)),
+            ServerMessage::Granted {
+                slot_id,
+                role,
+                qos,
+                jobserver_fifo,
+                fifo_tokens,
+                ..
+            } => {
+                return Ok(AcquiredSlot {
+                    stream,
+                    slot_id,
+                    role,
+                    qos,
+                    jobserver_fifo: jobserver_fifo.map(PathBuf::from),
+                    fifo_tokens,
+                });
+            }
             ServerMessage::Queued {
                 position,
                 active_slots,
@@ -389,12 +451,22 @@ fn apply_slot_env(cmd: &mut Command, slot_env: Option<&SlotEnv<'_>>) {
     }
 }
 
+fn report_child_pid(stream: &mut UnixStream, pid: u32) {
+    let req = ClientRequest::ReportChildPid { pid };
+    if let Ok(mut encoded) = serde_json::to_string(&req) {
+        encoded.push('\n');
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
 fn spawn_and_forward_signals(
     command: &[String],
     arg0: Option<&str>,
     qos: QosTier,
     no_taskpolicy: bool,
     slot_env: Option<SlotEnv<'_>>,
+    held_stream: Option<&mut UnixStream>,
 ) -> io::Result<i32> {
     let custom_taskpolicy = env::var_os(ENV_TASKPOLICY_BIN)
         .filter(|v| !v.is_empty())
@@ -454,7 +526,11 @@ fn spawn_and_forward_signals(
         }
         Err(err) => return Err(err),
     };
-    let child_pid = Pid::from_raw(child.id() as i32);
+    let raw_child_pid = child.id();
+    if let Some(stream) = held_stream {
+        report_child_pid(stream, raw_child_pid);
+    }
+    let child_pid = Pid::from_raw(raw_child_pid as i32);
 
     let got_int = Arc::new(AtomicBool::new(false));
     let got_term = Arc::new(AtomicBool::new(false));
@@ -622,8 +698,12 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 Some(holder) => format!("active (pid {}: {})", holder.pid, holder.command),
                 None => "free".to_string(),
             };
+            let cpu_str = match s.telemetry.cpu_utilization {
+                Some(util) => format!("{:.0}%", util * 100.0),
+                None => "n/a".to_string(),
+            };
             let mut out = format!(
-                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, load1m {:.2})",
+                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
                 s.daemon_pid,
                 s.pressure.state,
                 s.telemetry.raw_pressure_level,
