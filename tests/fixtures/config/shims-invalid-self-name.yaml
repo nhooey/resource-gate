@@ -1,0 +1,3 @@
+shims:
+  resource-gate:
+    match_all: true

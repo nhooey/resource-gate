@@ -6,6 +6,7 @@ use resource_gate::config::Config;
 use resource_gate::core::{ControllerState, PriorityClass, step};
 use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use resource_gate::paths::GatePaths;
+use resource_gate::shim::{ShimInvocationOptions, detect_multicall_invocation, run_shim};
 use resource_gate::telemetry::{NativeTelemetry, TelemetrySource};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -168,6 +169,16 @@ enum Commands {
         action: ConfigCommands,
     },
 
+    /// Run in shim mode for a named tool (useful for testing and explicit dispatch).
+    Shim {
+        /// Tool name to look up in `shims:` configuration and resolve on `PATH`.
+        tool: String,
+
+        /// Arguments passed through to the target tool.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Read-only telemetry recorder for host calibration.
     Sample {
         /// Sampling interval (e.g. 1s, 500ms).
@@ -267,6 +278,10 @@ fn run_sample(
 }
 
 fn main() -> ExitCode {
+    if let Some((tool, args)) = detect_multicall_invocation(std::env::args_os()) {
+        return run_shim(&tool, &args, ShimInvocationOptions::default());
+    }
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -356,10 +371,13 @@ fn main() -> ExitCode {
             let opts = RunOptions {
                 socket_path: paths.socket_path,
                 command,
+                arg0: None,
                 no_taskpolicy,
                 class,
                 task_epoch_ms: task_epoch,
                 ancestor_stop_list: loaded_cfg.priority.effective_ancestor_stop_list(),
+                allow_backfill: true,
+                role_overrides: None,
                 try_only,
                 min_human_idle,
                 require_ac,
@@ -457,6 +475,16 @@ fn main() -> ExitCode {
                 }
             },
         },
+        Commands::Shim { tool, args } => run_shim(
+            &tool,
+            &args,
+            ShimInvocationOptions {
+                config_path: cli.config.as_deref(),
+                socket: cli.socket,
+                status_file: cli.status_file,
+                jobserver_fifo: cli.jobserver_fifo,
+            },
+        ),
         Commands::Sample {
             interval,
             duration,
@@ -595,6 +623,31 @@ mod tests {
                 }
                 other => panic!("expected Run command, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn cli_parses_shim_subcommand_with_passthrough_args() {
+        let parsed = Cli::try_parse_from([
+            "resource-gate",
+            "--config",
+            "/tmp/test.yaml",
+            "shim",
+            "mytool",
+            "--",
+            "--option",
+            "k",
+            "v",
+            "build",
+        ])
+        .expect("shim subcommand should parse");
+        assert_eq!(parsed.config, Some(PathBuf::from("/tmp/test.yaml")));
+        match parsed.command {
+            Commands::Shim { tool, args } => {
+                assert_eq!(tool, "mytool");
+                assert_eq!(args, vec!["--option", "k", "v", "build"]);
+            }
+            other => panic!("expected Shim command, got {other:?}"),
         }
     }
 }

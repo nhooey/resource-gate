@@ -1,0 +1,6 @@
+shims:
+  tool:
+    match_all: true
+    env_by_role:
+      primary:
+        "BAD=KEY": "1"

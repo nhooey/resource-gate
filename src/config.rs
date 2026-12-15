@@ -1,8 +1,8 @@
 use crate::core::{
     Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig, HysteresisDurations,
     LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
-    PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy,
-    SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
+    PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig,
+    StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -515,6 +515,158 @@ impl Default for PrioritySection {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Subcommand trigger pattern for a shimmed tool: either a single token (`"build"`, `"--build"`)
+/// or a multi-word sequence (`["flake", "check"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubcommandPattern {
+    Single(String),
+    Multi(Vec<String>),
+}
+
+impl SubcommandPattern {
+    /// Return the pattern tokens as a slice of string slices.
+    pub fn tokens(&self) -> Vec<&str> {
+        match self {
+            Self::Single(s) => vec![s.as_str()],
+            Self::Multi(items) => items.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// Per-role environment variable overrides for a shimmed tool.
+///
+/// Values support `${SLOTS}` template substitution; `None` (`null` in YAML) unsets the variable
+/// in the child process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleEnvConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub primary: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backfill: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub direct: BTreeMap<String, Option<String>>,
+}
+
+impl RoleEnvConfig {
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.backfill.is_empty() && self.direct.is_empty()
+    }
+
+    pub fn for_role(&self, role: &str) -> Option<&BTreeMap<String, Option<String>>> {
+        match role {
+            "primary" => Some(&self.primary),
+            "backfill" => Some(&self.backfill),
+            "direct" => Some(&self.direct),
+            _ => None,
+        }
+    }
+}
+
+/// Optional per-role extra arguments appended when invoking a gated shimmed tool.
+///
+/// Values support `${SLOTS}` template substitution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleArgsConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backfill: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct: Vec<String>,
+}
+
+impl RoleArgsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.backfill.is_empty() && self.direct.is_empty()
+    }
+
+    pub fn for_role(&self, role: &str) -> Option<&[String]> {
+        match role {
+            "primary" => Some(&self.primary),
+            "backfill" => Some(&self.backfill),
+            "direct" => Some(&self.direct),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for a single tool shimmed via `resource-gate`'s multi-call `argv[0]` dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShimToolConfig {
+    /// Subcommand sequences that trigger gating (e.g. `["build", ["flake", "check"]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<SubcommandPattern>,
+
+    /// When true, gate every invocation of this tool regardless of arguments.
+    #[serde(default, alias = "match-all")]
+    pub match_all: bool,
+
+    /// Leading flags that consume a fixed number of following value tokens before the subcommand
+    /// (e.g. `{"--option": 2, "-C": 1}`).
+    #[serde(
+        default,
+        alias = "value-flags",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub value_flags: BTreeMap<String, usize>,
+
+    /// Skip leading `+...` tokens (such as toolchain selectors like `+nightly`) before matching.
+    #[serde(default = "default_true", alias = "skip-plus-prefix")]
+    pub skip_plus_prefix: bool,
+
+    /// Default priority class when `RESOURCE_GATE_CLASS` is not set in the environment.
+    #[serde(default)]
+    pub class: PriorityClass,
+
+    /// Whether this tool is eligible for backfill admission (default: true).
+    #[serde(default = "default_true", alias = "allow-backfill")]
+    pub allow_backfill: bool,
+
+    /// Whether to inject GNU Make 4.4 FIFO jobserver flags (`MAKEFLAGS` / `CARGO_MAKEFLAGS`).
+    #[serde(default, alias = "inject-jobserver")]
+    pub inject_jobserver: bool,
+
+    /// Per-role environment variable overrides (`primary`, `backfill`, `direct`).
+    #[serde(
+        default,
+        alias = "env-by-role",
+        skip_serializing_if = "RoleEnvConfig::is_empty"
+    )]
+    pub env_by_role: RoleEnvConfig,
+
+    /// Optional per-role extra arguments (`primary`, `backfill`, `direct`).
+    #[serde(
+        default,
+        alias = "args-by-role",
+        skip_serializing_if = "RoleArgsConfig::is_empty"
+    )]
+    pub args_by_role: RoleArgsConfig,
+}
+
+impl Default for ShimToolConfig {
+    fn default() -> Self {
+        Self {
+            subcommands: Vec::new(),
+            match_all: false,
+            value_flags: BTreeMap::new(),
+            skip_plus_prefix: true,
+            class: PriorityClass::Normal,
+            allow_backfill: true,
+            inject_jobserver: false,
+            env_by_role: RoleEnvConfig::default(),
+            args_by_role: RoleArgsConfig::default(),
+        }
+    }
+}
+
 /// Top-level YAML configuration for `resource-gate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -527,6 +679,8 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub runtime_dir: Option<PathBuf>,
+    #[serde(default, alias = "shim-dir", skip_serializing_if = "Option::is_none")]
+    pub shim_dir: Option<PathBuf>,
     #[serde(default = "default_build_process_names", alias = "build-process-names")]
     pub build_process_names: Vec<String>,
     pub sampling: SamplingSection,
@@ -536,6 +690,8 @@ pub struct Config {
     pub budget: BudgetSection,
     pub starvation: StarvationSection,
     pub priority: PrioritySection,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shims: BTreeMap<String, ShimToolConfig>,
 }
 
 impl Default for Config {
@@ -543,6 +699,7 @@ impl Default for Config {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             runtime_dir: None,
+            shim_dir: None,
             build_process_names: default_build_process_names(),
             sampling: SamplingSection::default(),
             memory: MemorySection::default(),
@@ -551,6 +708,7 @@ impl Default for Config {
             budget: BudgetSection::default(),
             starvation: StarvationSection::default(),
             priority: PrioritySection::default(),
+            shims: BTreeMap::new(),
         }
     }
 }
@@ -716,6 +874,8 @@ impl Config {
             ));
         }
 
+        validate_shims(&self.shims)?;
+
         Ok(())
     }
 
@@ -860,6 +1020,55 @@ fn validate_state_budget(name: &str, budget: StateBudget) -> Result<(), ConfigEr
             return Err(ConfigError::Validation(format!(
                 "{name}.jobserver_tokens must be >= 1"
             )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shims(shims: &BTreeMap<String, ShimToolConfig>) -> Result<(), ConfigError> {
+    for (tool, rule) in shims {
+        if tool.is_empty() || tool.contains('/') || tool.contains('\0') {
+            return Err(ConfigError::Validation(format!(
+                "shims.{tool}: tool name must be a non-empty basename without '/'"
+            )));
+        }
+        if tool == APP_NAME {
+            return Err(ConfigError::Validation(format!(
+                "shims.{tool}: cannot define a shim rule for '{APP_NAME}' itself"
+            )));
+        }
+        if !rule.match_all && rule.subcommands.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "shims.{tool}: must set match_all: true or declare at least one subcommand"
+            )));
+        }
+        for (idx, pat) in rule.subcommands.iter().enumerate() {
+            let tokens = pat.tokens();
+            if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.subcommands[{idx}]: pattern must contain only non-empty tokens"
+                )));
+            }
+        }
+        for flag in rule.value_flags.keys() {
+            if flag.is_empty() || !flag.starts_with('-') {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.value_flags.{flag}: flag name must start with '-'"
+                )));
+            }
+        }
+        for (role_name, env_map) in [
+            ("primary", &rule.env_by_role.primary),
+            ("backfill", &rule.env_by_role.backfill),
+            ("direct", &rule.env_by_role.direct),
+        ] {
+            for key in env_map.keys() {
+                if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    return Err(ConfigError::Validation(format!(
+                        "shims.{tool}.env_by_role.{role_name}.{key}: invalid environment variable name"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1096,5 +1305,66 @@ priority:
         assert!(policy.priority.aging_enabled);
         assert_eq!(policy.priority.aging_interval_ms, 45_000);
         assert_eq!(policy.priority.max_aging_promotions, 3);
+    }
+
+    #[test]
+    fn shims_section_defaults_empty_and_validates_rules() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.shims.is_empty());
+
+        let yaml = include_str!("../tests/fixtures/config/shims-valid.yaml");
+        let cfg = Config::from_yaml_str(yaml).expect("valid shims YAML should load");
+        assert_eq!(cfg.shim_dir, Some(PathBuf::from("/tmp/rg-shims")));
+        assert_eq!(cfg.shims.len(), 3);
+        let nix_rule = &cfg.shims["my-nix"];
+        assert!(!nix_rule.allow_backfill);
+        assert!(!nix_rule.inject_jobserver);
+        assert_eq!(nix_rule.value_flags.get("--option"), Some(&2));
+        let cargo_rule = &cfg.shims["my-cargo"];
+        assert!(cargo_rule.allow_backfill);
+        assert!(cargo_rule.inject_jobserver);
+        assert_eq!(
+            cargo_rule.env_by_role.primary.get("CARGO_BUILD_JOBS"),
+            Some(&None)
+        );
+        assert!(cfg.shims["my-make"].match_all);
+
+        // Round-trip through YAML.
+        let serialized = cfg.to_yaml_string().unwrap();
+        let reparsed = Config::from_yaml_str(&serialized).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        // Invalid rules are rejected.
+        for (name, raw) in [
+            (
+                "shims-invalid-empty-rule.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-empty-rule.yaml"),
+            ),
+            (
+                "shims-invalid-self-name.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-self-name.yaml"),
+            ),
+            (
+                "shims-invalid-slash-name.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-slash-name.yaml"),
+            ),
+            (
+                "shims-invalid-value-flag.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-value-flag.yaml"),
+            ),
+            (
+                "shims-invalid-empty-subcommand.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-empty-subcommand.yaml"),
+            ),
+            (
+                "shims-invalid-env-key.yaml",
+                include_str!("../tests/fixtures/config/shims-invalid-env-key.yaml"),
+            ),
+        ] {
+            assert!(
+                Config::from_yaml_str(raw).is_err(),
+                "expected invalid fixture {name} to be rejected"
+            );
+        }
     }
 }

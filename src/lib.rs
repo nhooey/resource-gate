@@ -8,4 +8,5 @@ pub mod jobserver;
 pub mod maintenance;
 pub mod paths;
 pub mod protocol;
+pub mod shim;
 pub mod telemetry;

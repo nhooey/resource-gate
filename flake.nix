@@ -49,6 +49,26 @@
       };
 
       flake = {
+        lib = {
+          mkShimDir =
+            {
+              pkgs,
+              tools,
+              package ? self.packages.${pkgs.stdenv.hostPlatform.system}.default,
+              name ? "resource-gate-shims",
+            }:
+            assert builtins.isList tools;
+            pkgs.linkFarm name (
+              map (
+                tool:
+                assert builtins.isString tool && tool != "" && tool != "resource-gate";
+                {
+                  name = "bin/${tool}";
+                  path = "${package}/bin/resource-gate";
+                }
+              ) tools
+            );
+        };
         darwinModules = {
           default = import ./nix/darwin-module.nix self;
           idle-maintenance = import ./nix/darwin-idle-maintenance.nix self;
