@@ -1,6 +1,6 @@
 use crate::core::{
     CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, PolicyConfig,
-    QueuedRequest, ResourceBudget, TelemetrySnapshot, compute_budget, step,
+    PriorityClass, QueuedRequest, ResourceBudget, TelemetrySnapshot, compute_budget, step,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
@@ -27,6 +27,8 @@ enum DaemonCommand {
         client_id: u64,
         pid: u32,
         command: String,
+        priority_class: PriorityClass,
+        task_epoch_ms: Option<u64>,
         reply: Sender<ServerMessage>,
     },
     TryAcquireIdle {
@@ -305,14 +307,20 @@ fn run_daemon_inner(
                 client_id,
                 pid,
                 command,
+                priority_class,
+                task_epoch_ms,
                 reply,
             } => {
                 clients.insert(client_id, reply);
+                let enqueued_at_ms = last_sample.timestamp_ms;
+                let resolved_epoch = task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
                 let req = QueuedRequest {
                     id: client_id,
                     pid,
                     command,
-                    enqueued_at_ms: last_sample.timestamp_ms,
+                    enqueued_at_ms,
+                    priority_class,
+                    task_epoch_ms: resolved_epoch,
                 };
                 let new_budget = compute_budget(
                     &topology,
@@ -320,9 +328,14 @@ fn run_daemon_inner(
                     &config.policy,
                     &state.cap_override,
                     state.active_holders.len(),
-                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                    state.queue_head_wait_ms(enqueued_at_ms),
                 );
-                let (next_state, events) = state.enqueue(req, &new_budget);
+                let (next_state, events) = state.enqueue_with_priority(
+                    req,
+                    &new_budget,
+                    enqueued_at_ms,
+                    &config.policy.priority,
+                );
                 state = next_state;
                 budget = new_budget;
                 (events, None)
@@ -335,11 +348,14 @@ fn run_daemon_inner(
                 reply,
             } => {
                 last_idle_sample = idle_telemetry.sample_idle();
+                let ts_ms = now_ms();
                 let req = QueuedRequest {
                     id: client_id,
                     pid,
                     command,
-                    enqueued_at_ms: now_ms(),
+                    enqueued_at_ms: ts_ms,
+                    priority_class: PriorityClass::Idle,
+                    task_epoch_ms: ts_ms,
                 };
                 let new_budget = compute_budget(
                     &topology,
@@ -384,15 +400,21 @@ fn run_daemon_inner(
                     .iter()
                     .filter(|h| h.id != client_id)
                     .count();
+                let ts_ms = last_sample.timestamp_ms;
                 let new_budget = compute_budget(
                     &topology,
                     &controller,
                     &config.policy,
                     &state.cap_override,
                     active_after,
-                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                    state.queue_head_wait_ms(ts_ms),
                 );
-                let (next_state, events) = state.release(client_id, &new_budget);
+                let (next_state, events) = state.release_with_priority(
+                    client_id,
+                    &new_budget,
+                    ts_ms,
+                    &config.policy.priority,
+                );
                 state = next_state;
                 budget = new_budget;
                 (events, None)
@@ -413,16 +435,21 @@ fn run_daemon_inner(
                 };
                 let prev_budget = budget.clone();
                 let updated_state = state.with_cap_override(next_override);
+                let ts_ms = last_sample.timestamp_ms;
                 let new_budget = compute_budget(
                     &topology,
                     &controller,
                     &config.policy,
                     &updated_state.cap_override,
                     updated_state.active_holders.len(),
-                    updated_state.queue_head_wait_ms(last_sample.timestamp_ms),
+                    updated_state.queue_head_wait_ms(ts_ms),
                 );
-                let (next_state, events) =
-                    updated_state.on_budget_update(Some(&prev_budget), &new_budget);
+                let (next_state, events) = updated_state.on_budget_update_with_priority(
+                    Some(&prev_budget),
+                    &new_budget,
+                    ts_ms,
+                    &config.policy.priority,
+                );
                 state = next_state;
                 budget = new_budget;
                 let _ = jobserver.resize(budget.jobserver_token_target);
@@ -461,7 +488,12 @@ fn run_daemon_inner(
                     state.active_holders.len(),
                     state.queue_head_wait_ms(last_sample.timestamp_ms),
                 );
-                let (next_state, events) = state.on_budget_update(Some(&prev_budget), &new_budget);
+                let (next_state, events) = state.on_budget_update_with_priority(
+                    Some(&prev_budget),
+                    &new_budget,
+                    last_sample.timestamp_ms,
+                    &config.policy.priority,
+                );
                 state = next_state;
                 budget = new_budget;
                 let _ = jobserver.resize(budget.jobserver_token_target);
@@ -648,13 +680,20 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
 
             let _ = tx.send(DaemonCommand::Release { client_id });
         }
-        ClientRequest::Acquire { pid, command } => {
+        ClientRequest::Acquire {
+            pid,
+            command,
+            priority_class,
+            task_epoch_ms,
+        } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
                 .send(DaemonCommand::Acquire {
                     client_id,
                     pid,
                     command,
+                    priority_class,
+                    task_epoch_ms,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -722,7 +761,7 @@ fn build_status_snapshot(
             queued: state.queue.len(),
             cap_override: state.cap_override.heavy_slots,
             holders: state.active_holders.clone(),
-            queue: state.queue.iter().cloned().collect(),
+            queue: state.queue.clone(),
         },
         jobserver: jobserver.status(state.cap_override.jobserver_tokens),
         pressure: PressureStatus {

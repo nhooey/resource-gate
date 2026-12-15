@@ -1,7 +1,7 @@
 use crate::idle::{HumanIdleReading, IdleTelemetrySnapshot, PowerSource};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::fmt;
+use std::str::FromStr;
 
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -514,6 +514,71 @@ impl Default for BudgetPolicyConfig {
     }
 }
 
+/// Priority class for queued command admission (`interactive > normal > batch > idle`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityClass {
+    Interactive = 0,
+    #[default]
+    Normal = 1,
+    Batch = 2,
+    Idle = 3,
+}
+
+impl PriorityClass {
+    /// Numeric scheduling rank where smaller values have higher priority.
+    pub const fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+impl fmt::Display for PriorityClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interactive => write!(f, "interactive"),
+            Self::Normal => write!(f, "normal"),
+            Self::Batch => write!(f, "batch"),
+            Self::Idle => write!(f, "idle"),
+        }
+    }
+}
+
+impl FromStr for PriorityClass {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "interactive" => Ok(Self::Interactive),
+            "normal" | "heavy" => Ok(Self::Normal),
+            "batch" => Ok(Self::Batch),
+            "idle" => Ok(Self::Idle),
+            other => Err(format!(
+                "invalid priority class '{other}' (expected interactive, normal, batch, or idle)"
+            )),
+        }
+    }
+}
+
+/// Anti-starvation aging configuration for priority-queue selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorityPolicyConfig {
+    pub aging_enabled: bool,
+    pub aging_interval_ms: u64,
+    pub max_aging_promotions: u8,
+}
+
+impl Default for PriorityPolicyConfig {
+    fn default() -> Self {
+        Self {
+            aging_enabled: true,
+            aging_interval_ms: 120_000,
+            max_aging_promotions: 2,
+        }
+    }
+}
+
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -524,6 +589,7 @@ pub struct PolicyConfig {
     pub thermal: ThermalPolicyConfig,
     pub hysteresis: HysteresisConfig,
     pub starvation: StarvationConfig,
+    pub priority: PriorityPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -536,6 +602,7 @@ impl Default for PolicyConfig {
             thermal: ThermalPolicyConfig::default(),
             hysteresis: HysteresisConfig::default(),
             starvation: StarvationConfig::default(),
+            priority: PriorityPolicyConfig::default(),
         }
     }
 }
@@ -1374,15 +1441,53 @@ pub struct Holder {
     pub command: String,
     pub acquired_at_ms: u64,
     pub qos: QosTier,
+    #[serde(default)]
+    pub priority_class: PriorityClass,
+    #[serde(default)]
+    pub task_epoch_ms: u64,
 }
 
-/// A queued heavy-command admission request waiting in FIFO order.
+/// A queued command admission request ordered by priority class, task epoch, enqueue time, and ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedRequest {
     pub id: u64,
     pub pid: u32,
     pub command: String,
     pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub priority_class: PriorityClass,
+    #[serde(default)]
+    pub task_epoch_ms: u64,
+}
+
+/// Effective priority rank after applying configurable anti-starvation aging.
+pub fn effective_priority_rank(
+    req: &QueuedRequest,
+    now_ms: u64,
+    policy: &PriorityPolicyConfig,
+) -> u8 {
+    let base_rank = req.priority_class.rank();
+    if !policy.aging_enabled || policy.aging_interval_ms == 0 || policy.max_aging_promotions == 0 {
+        return base_rank;
+    }
+    let wait_ms = now_ms.saturating_sub(req.enqueued_at_ms);
+    let promotions =
+        (wait_ms / policy.aging_interval_ms).min(u64::from(policy.max_aging_promotions)) as u8;
+    base_rank.saturating_sub(promotions)
+}
+
+/// Deterministic priority queue sort key: `(effective_class_rank, task_epoch_ms, enqueued_at_ms, id)`.
+pub fn queue_sort_key(
+    req: &QueuedRequest,
+    now_ms: u64,
+    policy: &PriorityPolicyConfig,
+) -> (u8, u64, u64, u64) {
+    (
+        effective_priority_rank(req, now_ms, policy),
+        req.task_epoch_ms,
+        req.enqueued_at_ms,
+        req.id,
+    )
 }
 
 /// Outbound events produced by pure state transitions.
@@ -1553,11 +1658,11 @@ pub fn evaluate_idle_admission(
     Ok(())
 }
 
-/// Immutable FIFO heavy-command admission state and single-flight idle-class lease.
+/// Immutable priority-queued admission state and single-flight idle-class lease.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateState {
     pub active_holders: Vec<Holder>,
-    pub queue: VecDeque<QueuedRequest>,
+    pub queue: Vec<QueuedRequest>,
     pub cap_override: CapOverride,
     pub active_idle_holder: Option<Holder>,
 }
@@ -1569,39 +1674,46 @@ impl GateState {
 
     pub fn queue_head_wait_ms(&self, now_ms: u64) -> Option<u64> {
         self.queue
-            .front()
-            .map(|front| now_ms.saturating_sub(front.enqueued_at_ms))
+            .iter()
+            .map(|req| now_ms.saturating_sub(req.enqueued_at_ms))
+            .max()
+    }
+
+    /// Pure transition: enqueue a new client request using default priority aging policy.
+    pub fn enqueue(&self, req: QueuedRequest, budget: &ResourceBudget) -> (Self, Vec<GateEvent>) {
+        let now_ms = req.enqueued_at_ms;
+        self.enqueue_with_priority(req, budget, now_ms, &PriorityPolicyConfig::default())
     }
 
     /// Pure transition: enqueue a new client request and admit immediately if capacity allows.
-    pub fn enqueue(&self, req: QueuedRequest, budget: &ResourceBudget) -> (Self, Vec<GateEvent>) {
+    pub fn enqueue_with_priority(
+        &self,
+        req: QueuedRequest,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+    ) -> (Self, Vec<GateEvent>) {
+        let req_id = req.id;
         let mut next = self.clone();
-        next.queue.push_back(req);
-        let (admitted_state, mut events) = next.drain_admissible(budget);
+        next.queue.push(req);
+        let (admitted_state, mut events) = next.drain_admissible(budget, now_ms, priority);
 
-        if let Some(pos) = admitted_state.queue.iter().position(|q| {
-            !events
+        if let Some(pos) = admitted_state.queue.iter().position(|q| q.id == req_id) {
+            let already_notified = events
                 .iter()
-                .any(|e| matches!(e, GateEvent::Grant { id, .. } if *id == q.id))
-                && q.id == admitted_state.queue.back().map_or(0, |b| b.id)
-        }) {
-            if let Some(q) = admitted_state.queue.get(pos) {
-                let already_notified = events
-                    .iter()
-                    .any(|e| matches!(e, GateEvent::NotifyQueued { id, .. } if *id == q.id));
-                if !already_notified {
-                    events.push(GateEvent::NotifyQueued {
-                        id: q.id,
-                        position: pos + 1,
-                        active_slots: admitted_state.active_holders.len(),
-                        slot_limit: budget.heavy_slot_limit,
-                        reason: format_wait_reason(
-                            admitted_state.active_holders.len(),
-                            budget.heavy_slot_limit,
-                            budget.admission_block_reason.as_ref(),
-                        ),
-                    });
-                }
+                .any(|e| matches!(e, GateEvent::NotifyQueued { id, .. } if *id == req_id));
+            if !already_notified {
+                events.push(GateEvent::NotifyQueued {
+                    id: req_id,
+                    position: pos + 1,
+                    active_slots: admitted_state.active_holders.len(),
+                    slot_limit: budget.heavy_slot_limit,
+                    reason: format_wait_reason(
+                        admitted_state.active_holders.len(),
+                        budget.heavy_slot_limit,
+                        budget.admission_block_reason.as_ref(),
+                    ),
+                });
             }
         }
 
@@ -1635,6 +1747,8 @@ impl GateState {
             command: req.command,
             acquired_at_ms: req.enqueued_at_ms,
             qos: QosTier::Background,
+            priority_class: PriorityClass::Idle,
+            task_epoch_ms: req.task_epoch_ms,
         });
         let event = GateEvent::Grant {
             id: req.id,
@@ -1645,8 +1759,25 @@ impl GateState {
         (next, Ok(event))
     }
 
-    /// Pure transition: release a client (whether holding a heavy slot, holding the idle lease, or waiting in the queue).
+    /// Pure transition: release a client using default priority aging policy.
     pub fn release(&self, id: u64, budget: &ResourceBudget) -> (Self, Vec<GateEvent>) {
+        let now_ms = self
+            .queue
+            .iter()
+            .map(|q| q.enqueued_at_ms)
+            .max()
+            .unwrap_or(0);
+        self.release_with_priority(id, budget, now_ms, &PriorityPolicyConfig::default())
+    }
+
+    /// Pure transition: release a client (whether holding a heavy slot, holding the idle lease, or waiting in the queue).
+    pub fn release_with_priority(
+        &self,
+        id: u64,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+    ) -> (Self, Vec<GateEvent>) {
         let mut next = self.clone();
         let removed_holder = if let Some(idx) = next.active_holders.iter().position(|h| h.id == id)
         {
@@ -1674,7 +1805,7 @@ impl GateState {
             return (next, Vec::new());
         }
 
-        let (admitted_state, mut events) = next.drain_admissible(budget);
+        let (admitted_state, mut events) = next.drain_admissible(budget, now_ms, priority);
 
         if !admitted_state.queue.is_empty() {
             events.extend(admitted_state.queued_notifications(budget));
@@ -1683,14 +1814,36 @@ impl GateState {
         (admitted_state, events)
     }
 
-    /// Pure transition: apply an updated resource budget (telemetry tick or pressure change).
-    /// Never evicts active holders; admits queued clients in FIFO order if slots opened.
+    /// Pure transition: apply an updated resource budget using default priority aging policy.
     pub fn on_budget_update(
         &self,
         prev_budget: Option<&ResourceBudget>,
         budget: &ResourceBudget,
     ) -> (Self, Vec<GateEvent>) {
-        let (admitted_state, mut events) = self.clone().drain_admissible(budget);
+        let now_ms = self
+            .queue
+            .iter()
+            .map(|q| q.enqueued_at_ms)
+            .max()
+            .unwrap_or(0);
+        self.on_budget_update_with_priority(
+            prev_budget,
+            budget,
+            now_ms,
+            &PriorityPolicyConfig::default(),
+        )
+    }
+
+    /// Pure transition: apply an updated resource budget (telemetry tick or pressure change).
+    /// Never evicts active holders; admits queued clients in priority order if slots opened.
+    pub fn on_budget_update_with_priority(
+        &self,
+        prev_budget: Option<&ResourceBudget>,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+    ) -> (Self, Vec<GateEvent>) {
+        let (admitted_state, mut events) = self.clone().drain_admissible(budget, now_ms, priority);
 
         let budget_changed = prev_budget.is_none_or(|prev| {
             prev.heavy_slot_limit != budget.heavy_slot_limit
@@ -1711,18 +1864,25 @@ impl GateState {
         next
     }
 
-    fn drain_admissible(mut self, budget: &ResourceBudget) -> (Self, Vec<GateEvent>) {
+    fn drain_admissible(
+        mut self,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+    ) -> (Self, Vec<GateEvent>) {
+        self.queue
+            .sort_by_key(|req| queue_sort_key(req, now_ms, priority));
         let mut events = Vec::new();
-        while self.active_holders.len() < budget.heavy_slot_limit {
-            let Some(req) = self.queue.pop_front() else {
-                break;
-            };
+        while self.active_holders.len() < budget.heavy_slot_limit && !self.queue.is_empty() {
+            let req = self.queue.remove(0);
             let holder = Holder {
                 id: req.id,
                 pid: req.pid,
                 command: req.command,
-                acquired_at_ms: req.enqueued_at_ms,
+                acquired_at_ms: now_ms.max(req.enqueued_at_ms),
                 qos: budget.recommended_qos,
+                priority_class: req.priority_class,
+                task_epoch_ms: req.task_epoch_ms,
             };
             self.active_holders.push(holder);
             events.push(GateEvent::Grant {
@@ -2369,6 +2529,8 @@ mod tests {
             pid: 1000 + id as u32,
             command: format!("cmd-{id}"),
             enqueued_at_ms: id * 100,
+            priority_class: PriorityClass::Normal,
+            task_epoch_ms: id * 100,
         };
 
         let (state, ev1) = state.enqueue(req(1), &nom_budget);
@@ -2496,6 +2658,8 @@ mod tests {
             command: "bg-task".to_string(),
             acquired_at_ms: 1000,
             qos: QosTier::Background,
+            priority_class: PriorityClass::Idle,
+            task_epoch_ms: 1000,
         };
         assert_eq!(
             evaluate_idle_admission(
@@ -2618,6 +2782,8 @@ mod tests {
             pid: 1001,
             command: "idle-1".to_string(),
             enqueued_at_ms: 5000,
+            priority_class: PriorityClass::Idle,
+            task_epoch_ms: 5000,
         };
         let (state, res1) =
             state.try_acquire_idle(req1, PressureState::Normal, &budget, &idle_snap, &idle_req);
@@ -2639,6 +2805,8 @@ mod tests {
             pid: 1002,
             command: "idle-2".to_string(),
             enqueued_at_ms: 5001,
+            priority_class: PriorityClass::Idle,
+            task_epoch_ms: 5001,
         };
         let (state, res2) = state.try_acquire_idle(
             req2.clone(),
@@ -2662,5 +2830,180 @@ mod tests {
             state.try_acquire_idle(req2, PressureState::Normal, &budget, &idle_snap, &idle_req);
         assert!(matches!(res2_retry, Ok(GateEvent::Grant { id: 11, .. })));
         assert_eq!(state.active_idle_holder.as_ref().unwrap().id, 11);
+    }
+
+    #[test]
+    fn priority_queue_orders_by_class_then_task_epoch_then_enqueue_then_id() {
+        let budget_one = ResourceBudget {
+            heavy_slot_limit: 1,
+            jobserver_token_target: 6,
+            recommended_qos: QosTier::Utility,
+            admission_block_reason: None,
+        };
+        let policy = PriorityPolicyConfig {
+            aging_enabled: false,
+            aging_interval_ms: 0,
+            max_aging_promotions: 0,
+        };
+
+        let make_req = |id: u64, class: PriorityClass, epoch: u64, enq: u64| QueuedRequest {
+            id,
+            pid: 2000 + id as u32,
+            command: format!("job-{id}"),
+            enqueued_at_ms: enq,
+            priority_class: class,
+            task_epoch_ms: epoch,
+        };
+
+        // Occupy the single slot with id 1.
+        let state = GateState::new();
+        let (state, _) = state.enqueue_with_priority(
+            make_req(1, PriorityClass::Normal, 1000, 1000),
+            &budget_one,
+            1000,
+            &policy,
+        );
+
+        // Enqueue mixed classes and epochs in reverse order.
+        let (state, _) = state.enqueue_with_priority(
+            make_req(2, PriorityClass::Idle, 500, 1010),
+            &budget_one,
+            1010,
+            &policy,
+        );
+        let (state, _) = state.enqueue_with_priority(
+            make_req(3, PriorityClass::Batch, 600, 1020),
+            &budget_one,
+            1020,
+            &policy,
+        );
+        // Newer task epoch enqueued earlier than older task epoch in Normal class.
+        let (state, _) = state.enqueue_with_priority(
+            make_req(4, PriorityClass::Normal, 900, 1030),
+            &budget_one,
+            1030,
+            &policy,
+        );
+        let (state, _) = state.enqueue_with_priority(
+            make_req(5, PriorityClass::Normal, 700, 1040),
+            &budget_one,
+            1040,
+            &policy,
+        );
+        // Same class + same epoch: earlier enqueued_at_ms wins; same enqueued_at_ms: lower id wins.
+        let (state, _) = state.enqueue_with_priority(
+            make_req(7, PriorityClass::Normal, 700, 1050),
+            &budget_one,
+            1050,
+            &policy,
+        );
+        let (state, _) = state.enqueue_with_priority(
+            make_req(6, PriorityClass::Normal, 700, 1050),
+            &budget_one,
+            1050,
+            &policy,
+        );
+        let (state, _) = state.enqueue_with_priority(
+            make_req(8, PriorityClass::Interactive, 2000, 1060),
+            &budget_one,
+            1060,
+            &policy,
+        );
+
+        // Release slots one by one and record grant order.
+        let mut cur_state = state;
+        let mut granted_order = Vec::new();
+        let mut active_id = 1;
+        for step_idx in 0..7 {
+            let (next_state, events) =
+                cur_state.release_with_priority(active_id, &budget_one, 2000 + step_idx, &policy);
+            let granted = events.iter().find_map(|e| match e {
+                GateEvent::Grant { id, .. } => Some(*id),
+                _ => None,
+            });
+            let next_id = granted.expect("expected next queued job to be granted");
+            granted_order.push(next_id);
+            active_id = next_id;
+            cur_state = next_state;
+        }
+
+        // Expected order:
+        // 8 (Interactive),
+        // 5 (Normal, epoch 700, enq 1040),
+        // 6 (Normal, epoch 700, enq 1050, id 6),
+        // 7 (Normal, epoch 700, enq 1050, id 7),
+        // 4 (Normal, epoch 900),
+        // 3 (Batch),
+        // 2 (Idle).
+        assert_eq!(granted_order, vec![8, 5, 6, 7, 4, 3, 2]);
+    }
+
+    #[test]
+    fn anti_starvation_aging_promotes_waiting_batch_above_newer_normal() {
+        let budget_one = ResourceBudget {
+            heavy_slot_limit: 1,
+            jobserver_token_target: 6,
+            recommended_qos: QosTier::Utility,
+            admission_block_reason: None,
+        };
+        let policy = PriorityPolicyConfig {
+            aging_enabled: true,
+            aging_interval_ms: 60_000,
+            max_aging_promotions: 2,
+        };
+
+        let state = GateState::new();
+        let (state, _) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 1,
+                pid: 1001,
+                command: "holder".to_string(),
+                enqueued_at_ms: 1_000,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: 1_000,
+            },
+            &budget_one,
+            1_000,
+            &policy,
+        );
+        // Batch job queued at t=1_000 with old epoch 1_000.
+        let (state, _) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 2,
+                pid: 1002,
+                command: "old-batch".to_string(),
+                enqueued_at_ms: 1_000,
+                priority_class: PriorityClass::Batch,
+                task_epoch_ms: 1_000,
+            },
+            &budget_one,
+            1_000,
+            &policy,
+        );
+        // Fresh Normal job queued at t=61_000 (after one aging interval).
+        let (state, _) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 3,
+                pid: 1003,
+                command: "new-normal".to_string(),
+                enqueued_at_ms: 61_000,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: 61_000,
+            },
+            &budget_one,
+            61_000,
+            &policy,
+        );
+
+        // At t=61_000, old-batch has waited 60_000ms -> 1 promotion -> effective rank 1 (Normal),
+        // and task_epoch_ms 1_000 < 61_000, so it dequeues before new-normal.
+        let (state, events) = state.release_with_priority(1, &budget_one, 61_000, &policy);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, GateEvent::Grant { id: 2, .. }))
+        );
+        assert_eq!(state.active_holders[0].id, 2);
+        assert_eq!(state.queue[0].id, 3);
     }
 }

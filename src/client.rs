@@ -1,7 +1,9 @@
-use crate::core::{AdmissionClass, IdleAdmissionRequest, QosTier};
+use crate::core::{IdleAdmissionRequest, PriorityClass, QosTier};
+use crate::epoch::resolve_task_epoch;
 use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
+use crate::telemetry::now_ms;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::env;
@@ -25,6 +27,10 @@ pub const ENV_ACTIVE: &str = "RESOURCE_GATE_ACTIVE";
 pub const ENV_SLOT_ID: &str = "RESOURCE_GATE_SLOT_ID";
 /// Environment variable carrying the scheduling role (`primary`, `idle`, `direct`) into gated children.
 pub const ENV_ROLE: &str = "RESOURCE_GATE_ROLE";
+/// Environment variable selecting the default priority class (`interactive`, `normal`, `batch`, `idle`).
+pub const ENV_CLASS: &str = "RESOURCE_GATE_CLASS";
+/// Environment variable carrying the task start epoch in milliseconds since Unix epoch.
+pub const ENV_TASK_EPOCH: &str = "RESOURCE_GATE_TASK_EPOCH";
 /// Optional override for the `taskpolicy` binary path (primarily for testing).
 pub const ENV_TASKPOLICY_BIN: &str = "RESOURCE_GATE_TASKPOLICY_BIN";
 
@@ -35,6 +41,7 @@ const TASKPOLICY_EPERM_EXIT_CODE: i32 = 70;
 struct SlotEnv<'a> {
     slot_id: Option<u64>,
     role: &'a str,
+    task_epoch_ms: Option<u64>,
 }
 
 fn is_permission_denied(err: &io::Error) -> bool {
@@ -48,7 +55,9 @@ pub struct RunOptions {
     pub socket_path: std::path::PathBuf,
     pub command: Vec<String>,
     pub no_taskpolicy: bool,
-    pub class: AdmissionClass,
+    pub class: PriorityClass,
+    pub task_epoch_ms: Option<u64>,
+    pub ancestor_stop_list: Vec<String>,
     pub try_only: bool,
     pub min_human_idle: Duration,
     pub require_ac: bool,
@@ -56,8 +65,8 @@ pub struct RunOptions {
     pub skip_exit_zero: bool,
 }
 
-/// Execute a command gated by the daemon's heavy-command admission queue or single-flight idle gate.
-/// Heavy-class requests fall back gracefully to direct execution (under `taskpolicy -c utility` on
+/// Execute a command gated by the daemon's priority admission queue or single-flight idle gate.
+/// Queued requests fall back gracefully to direct execution (under `taskpolicy -c utility` on
 /// macOS) if the daemon is unavailable. Idle-class `--try` requests fail closed with `EX_TEMPFAIL`
 /// (or `0` with `--skip-exit-zero`) whenever denied or when the daemon is unreachable.
 pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
@@ -75,89 +84,88 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
 
     let command_summary = opts.command.join(" ");
 
-    match opts.class {
-        AdmissionClass::Heavy => {
-            if opts.try_only {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--try is only supported with --class idle",
-                ));
-            }
-            let (held_stream, slot_id, qos, role) = match acquire_slot(
-                &opts.socket_path,
-                &command_summary,
-            ) {
-                Ok((stream, slot_id, qos)) => (Some(stream), Some(slot_id), qos, "primary"),
-                Err(err) if is_permission_denied(&err) => {
-                    eprintln!(
-                        "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
-                        opts.socket_path.display()
-                    );
-                    (None, None, QosTier::Utility, "direct")
-                }
-                Err(err) => {
-                    eprintln!(
-                        "resource-gate: warning: daemon unavailable ({err}), running directly"
-                    );
-                    (None, None, QosTier::Utility, "direct")
-                }
-            };
-
-            let status_code = spawn_and_forward_signals(
-                &opts.command,
-                qos,
-                opts.no_taskpolicy,
-                Some(SlotEnv { slot_id, role }),
-            )?;
-            // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
-            drop(held_stream);
-            Ok(status_code)
+    if opts.try_only {
+        if opts.class != PriorityClass::Idle {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--try is only supported with --class idle",
+            ));
         }
-        AdmissionClass::Idle => {
-            if !opts.try_only {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--class idle requires --try",
-                ));
+        let skip_code = if opts.skip_exit_zero { 0 } else { EX_TEMPFAIL };
+        let idle_req = IdleAdmissionRequest {
+            min_human_idle_ms: opts.min_human_idle.as_millis().min(u64::MAX as u128) as u64,
+            require_ac: opts.require_ac,
+            headless_is_idle: opts.headless_is_idle,
+        };
+        return match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
+            Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos)) => {
+                let status_code = spawn_and_forward_signals(
+                    &opts.command,
+                    qos,
+                    opts.no_taskpolicy,
+                    Some(SlotEnv {
+                        slot_id: Some(slot_id),
+                        role: "idle",
+                        task_epoch_ms: None,
+                    }),
+                )?;
+                drop(stream);
+                Ok(status_code)
             }
-            let skip_code = if opts.skip_exit_zero { 0 } else { EX_TEMPFAIL };
-            let idle_req = IdleAdmissionRequest {
-                min_human_idle_ms: opts.min_human_idle.as_millis().min(u64::MAX as u128) as u64,
-                require_ac: opts.require_ac,
-                headless_is_idle: opts.headless_is_idle,
-            };
-            match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
-                Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos)) => {
-                    let status_code = spawn_and_forward_signals(
-                        &opts.command,
-                        qos,
-                        opts.no_taskpolicy,
-                        Some(SlotEnv {
-                            slot_id: Some(slot_id),
-                            role: "idle",
-                        }),
-                    )?;
-                    drop(stream);
-                    Ok(status_code)
-                }
-                Ok(IdleAcquireOutcome::Denied(reason)) => {
-                    eprintln!("resource-gate: idle admission denied: {reason}");
-                    Ok(skip_code)
-                }
-                Err(err) if is_permission_denied(&err) => {
-                    eprintln!(
-                        "resource-gate: idle admission denied (permission denied connecting to {}: {err}; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR)",
-                        opts.socket_path.display()
-                    );
-                    Ok(skip_code)
-                }
-                Err(err) => {
-                    eprintln!("resource-gate: idle admission denied (daemon unavailable: {err})");
-                    Ok(skip_code)
-                }
+            Ok(IdleAcquireOutcome::Denied(reason)) => {
+                eprintln!("resource-gate: idle admission denied: {reason}");
+                Ok(skip_code)
             }
-        }
+            Err(err) if is_permission_denied(&err) => {
+                eprintln!(
+                    "resource-gate: idle admission denied (permission denied connecting to {}: {err}; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR)",
+                    opts.socket_path.display()
+                );
+                Ok(skip_code)
+            }
+            Err(err) => {
+                eprintln!("resource-gate: idle admission denied (daemon unavailable: {err})");
+                Ok(skip_code)
+            }
+        };
     }
+
+    let resolved_epoch_ms =
+        resolve_task_epoch(opts.task_epoch_ms, &opts.ancestor_stop_list, now_ms());
+
+    let (held_stream, slot_id, qos, role) = match acquire_slot(
+        &opts.socket_path,
+        &command_summary,
+        opts.class,
+        resolved_epoch_ms,
+    ) {
+        Ok((stream, slot_id, qos)) => (Some(stream), Some(slot_id), qos, "primary"),
+        Err(err) if is_permission_denied(&err) => {
+            eprintln!(
+                "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
+                opts.socket_path.display()
+            );
+            (None, None, QosTier::Utility, "direct")
+        }
+        Err(err) => {
+            eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
+            (None, None, QosTier::Utility, "direct")
+        }
+    };
+
+    let status_code = spawn_and_forward_signals(
+        &opts.command,
+        qos,
+        opts.no_taskpolicy,
+        Some(SlotEnv {
+            slot_id,
+            role,
+            task_epoch_ms: Some(resolved_epoch_ms),
+        }),
+    )?;
+    // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
+    drop(held_stream);
+    Ok(status_code)
 }
 
 enum IdleAcquireOutcome {
@@ -210,11 +218,15 @@ fn try_acquire_idle_slot(
 fn acquire_slot(
     socket_path: &Path,
     command_summary: &str,
+    priority_class: PriorityClass,
+    task_epoch_ms: u64,
 ) -> io::Result<(UnixStream, u64, QosTier)> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
         pid: std::process::id(),
         command: command_summary.to_string(),
+        priority_class,
+        task_epoch_ms: Some(task_epoch_ms),
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -347,6 +359,9 @@ fn spawn_and_forward_signals(
         if let Some(slot_id) = env_meta.slot_id {
             cmd.env(ENV_SLOT_ID, slot_id.to_string());
         }
+        if let Some(epoch_ms) = env_meta.task_epoch_ms {
+            cmd.env(ENV_TASK_EPOCH, epoch_ms.to_string());
+        }
     }
 
     cmd.stdin(Stdio::inherit())
@@ -368,6 +383,9 @@ fn spawn_and_forward_signals(
                 fallback.env(ENV_ROLE, env_meta.role);
                 if let Some(slot_id) = env_meta.slot_id {
                     fallback.env(ENV_SLOT_ID, slot_id.to_string());
+                }
+                if let Some(epoch_ms) = env_meta.task_epoch_ms {
+                    fallback.env(ENV_TASK_EPOCH, epoch_ms.to_string());
                 }
             }
             fallback

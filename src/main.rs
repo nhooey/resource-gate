@@ -3,7 +3,7 @@ use resource_gate::client::{
     RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
 };
 use resource_gate::config::Config;
-use resource_gate::core::{AdmissionClass, ControllerState, step};
+use resource_gate::core::{ControllerState, PriorityClass, step};
 use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use resource_gate::paths::GatePaths;
 use resource_gate::telemetry::{NativeTelemetry, TelemetrySource};
@@ -44,15 +44,20 @@ struct Cli {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 enum CliRunClass {
-    Heavy,
+    Interactive,
+    #[value(alias = "heavy")]
+    Normal,
+    Batch,
     Idle,
 }
 
-impl From<CliRunClass> for AdmissionClass {
+impl From<CliRunClass> for PriorityClass {
     fn from(value: CliRunClass) -> Self {
         match value {
-            CliRunClass::Heavy => AdmissionClass::Heavy,
-            CliRunClass::Idle => AdmissionClass::Idle,
+            CliRunClass::Interactive => PriorityClass::Interactive,
+            CliRunClass::Normal => PriorityClass::Normal,
+            CliRunClass::Batch => PriorityClass::Batch,
+            CliRunClass::Idle => PriorityClass::Idle,
         }
     }
 }
@@ -86,13 +91,22 @@ enum Commands {
         tick_ms: Option<u64>,
     },
 
-    /// Acquire an admission slot (heavy or idle class) and run a command with QoS wrapping.
+    /// Acquire an admission slot and run a command with priority scheduling and QoS wrapping.
     Run {
-        /// Admission class: `heavy` (default) or `idle`.
-        #[arg(long, value_enum, default_value_t = CliRunClass::Heavy)]
+        /// Priority class: `interactive`, `normal` (default, alias `heavy`), `batch`, or `idle`.
+        #[arg(
+            long,
+            value_enum,
+            env = "RESOURCE_GATE_CLASS",
+            default_value_t = CliRunClass::Normal
+        )]
         class: CliRunClass,
 
-        /// Non-blocking admission check: exit immediately when denied instead of waiting.
+        /// Explicit task start epoch in milliseconds since Unix epoch (oldest-first within class).
+        #[arg(long, env = "RESOURCE_GATE_TASK_EPOCH")]
+        task_epoch: Option<u64>,
+
+        /// Non-blocking admission check: exit immediately when denied instead of waiting (`--class idle` only).
         #[arg(long = "try")]
         try_only: bool,
 
@@ -302,6 +316,7 @@ fn main() -> ExitCode {
         }
         Commands::Run {
             class,
+            task_epoch,
             try_only,
             min_human_idle,
             require_ac,
@@ -310,21 +325,19 @@ fn main() -> ExitCode {
             no_taskpolicy,
             command,
         } => {
-            let config_runtime_dir = Config::load(cli.config.as_deref())
-                .ok()
-                .and_then(|c| c.runtime_dir);
+            let loaded_cfg = Config::load(cli.config.as_deref()).unwrap_or_default();
             let paths = GatePaths::resolve_with_runtime_dir(
-                config_runtime_dir,
+                loaded_cfg.runtime_dir.clone(),
                 cli.socket,
                 cli.status_file,
                 cli.jobserver_fifo,
             );
-            let class: AdmissionClass = class.into();
-            if class == AdmissionClass::Heavy
+            let class: PriorityClass = class.into();
+            if (class != PriorityClass::Idle || !try_only)
                 && (min_human_idle.is_some() || require_ac || skip_exit_zero)
             {
                 eprintln!(
-                    "resource-gate run error: --min-human-idle, --require-ac, and --skip-exit-zero require --class idle"
+                    "resource-gate run error: --min-human-idle, --require-ac, and --skip-exit-zero require --class idle --try"
                 );
                 return ExitCode::FAILURE;
             }
@@ -345,6 +358,8 @@ fn main() -> ExitCode {
                 command,
                 no_taskpolicy,
                 class,
+                task_epoch_ms: task_epoch,
+                ancestor_stop_list: loaded_cfg.priority.effective_ancestor_stop_list(),
                 try_only,
                 min_human_idle,
                 require_ac,
@@ -549,5 +564,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_priority_classes_heavy_alias_and_task_epoch() {
+        for (raw, expected) in [
+            ("interactive", CliRunClass::Interactive),
+            ("normal", CliRunClass::Normal),
+            ("heavy", CliRunClass::Normal),
+            ("batch", CliRunClass::Batch),
+            ("idle", CliRunClass::Idle),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "resource-gate",
+                "run",
+                "--class",
+                raw,
+                "--task-epoch",
+                "1700000000123",
+                "--",
+                "true",
+            ])
+            .unwrap_or_else(|e| panic!("failed to parse --class {raw}: {e}"));
+            match parsed.command {
+                Commands::Run {
+                    class, task_epoch, ..
+                } => {
+                    assert_eq!(class, expected);
+                    assert_eq!(task_epoch, Some(1_700_000_000_123));
+                }
+                other => panic!("expected Run command, got {other:?}"),
+            }
+        }
     }
 }
