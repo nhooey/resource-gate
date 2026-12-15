@@ -4,7 +4,7 @@ use crate::core::{
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
-use crate::paths::GatePaths;
+use crate::paths::{GatePaths, ensure_runtime_dir};
 use crate::protocol::{
     ClientRequest, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
     ServerMessage, StatusSnapshot,
@@ -172,10 +172,10 @@ fn run_daemon_inner(
     ready: Option<mpsc::SyncSender<io::Result<()>>>,
 ) -> io::Result<()> {
     if let Some(parent) = config.paths.socket_path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_runtime_dir(parent)?;
     }
     if let Some(parent) = config.paths.status_file.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_runtime_dir(parent)?;
     }
     if config.paths.socket_path.exists() {
         let _ = fs::remove_file(&config.paths.socket_path);
@@ -749,7 +749,7 @@ fn build_status_snapshot(
 /// Write `status.json` atomically via sibling temp file + rename so readers never observe partial JSON.
 pub fn write_status_atomic(path: &Path, snapshot: &StatusSnapshot) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_runtime_dir(parent)?;
     }
     let tmp_name = format!(
         ".{}.tmp.{}",
