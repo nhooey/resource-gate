@@ -1,0 +1,5 @@
+shims:
+  tool:
+    subcommands: [build]
+    value_flags:
+      badflag: 1

@@ -347,6 +347,28 @@
             ${lib.getExe idle-maintenance} config check --config ${hmDarwinIr}
             touch $out
           '';
+
+        mk-shim-dir-check =
+          let
+            shimDir = self.lib.mkShimDir {
+              inherit pkgs;
+              tools = [
+                "example-build"
+                "example-check"
+              ];
+            };
+          in
+          pkgs.runCommand "resource-gate-mk-shim-dir-check"
+            {
+              env = {
+                SHIM_DIR = "${shimDir}";
+                RESOURCE_GATE_BIN = "${resource-gate}/bin/resource-gate";
+                EXAMPLE_BUILD_FIXTURE = "${../tests/fixtures/shims/example-build.sh}";
+              };
+            }
+            ''
+              ${pkgs.runtimeShell} ${../tests/checks/mk-shim-dir-check.sh}
+            '';
       };
 
       treefmt = {

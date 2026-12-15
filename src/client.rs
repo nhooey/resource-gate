@@ -1,8 +1,10 @@
+use crate::config::{RoleArgsConfig, RoleEnvConfig};
 use crate::core::{IdleAdmissionRequest, PriorityClass, QosTier};
 use crate::epoch::resolve_task_epoch;
 use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
+use crate::shim::{merge_jobserver_flag, resolve_role_args, resolve_role_env};
 use crate::telemetry::now_ms;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -10,7 +12,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -42,6 +44,16 @@ struct SlotEnv<'a> {
     slot_id: Option<u64>,
     role: &'a str,
     task_epoch_ms: Option<u64>,
+    extra_env: Vec<(String, Option<String>)>,
+}
+
+/// Optional per-role environment, argument, and jobserver overrides for gated shim executions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleOverrides {
+    pub env_by_role: RoleEnvConfig,
+    pub args_by_role: RoleArgsConfig,
+    pub slots: usize,
+    pub jobserver_fifo: Option<PathBuf>,
 }
 
 fn is_permission_denied(err: &io::Error) -> bool {
@@ -54,10 +66,13 @@ fn is_permission_denied(err: &io::Error) -> bool {
 pub struct RunOptions {
     pub socket_path: std::path::PathBuf,
     pub command: Vec<String>,
+    pub arg0: Option<String>,
     pub no_taskpolicy: bool,
     pub class: PriorityClass,
     pub task_epoch_ms: Option<u64>,
     pub ancestor_stop_list: Vec<String>,
+    pub allow_backfill: bool,
+    pub role_overrides: Option<RoleOverrides>,
     pub try_only: bool,
     pub min_human_idle: Duration,
     pub require_ac: bool,
@@ -79,7 +94,13 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
 
     if env::var_os(ENV_ACTIVE).is_some_and(|v| v == "1") {
         // Already inside a gated process tree: pass through immediately to prevent nested deadlocks.
-        return spawn_and_forward_signals(&opts.command, QosTier::Utility, true, None);
+        return spawn_and_forward_signals(
+            &opts.command,
+            opts.arg0.as_deref(),
+            QosTier::Utility,
+            true,
+            None,
+        );
     }
 
     let command_summary = opts.command.join(" ");
@@ -101,12 +122,14 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             Ok(IdleAcquireOutcome::Granted(stream, slot_id, qos)) => {
                 let status_code = spawn_and_forward_signals(
                     &opts.command,
+                    opts.arg0.as_deref(),
                     qos,
                     opts.no_taskpolicy,
                     Some(SlotEnv {
                         slot_id: Some(slot_id),
                         role: "idle",
                         task_epoch_ms: None,
+                        extra_env: Vec::new(),
                     }),
                 )?;
                 drop(stream);
@@ -153,14 +176,40 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         }
     };
 
+    let mut effective_command = opts.command.clone();
+    let mut extra_env = Vec::new();
+    if let Some(ref overrides) = opts.role_overrides {
+        let extra_args = resolve_role_args(&overrides.args_by_role, role, overrides.slots);
+        effective_command.extend(extra_args);
+        extra_env.extend(resolve_role_env(
+            &overrides.env_by_role,
+            role,
+            overrides.slots,
+        ));
+        if role != "direct" {
+            if let Some(ref fifo) = overrides.jobserver_fifo {
+                if fifo.exists() {
+                    for var in ["MAKEFLAGS", "CARGO_MAKEFLAGS"] {
+                        if !extra_env.iter().any(|(k, _)| k == var) {
+                            let merged = merge_jobserver_flag(env::var(var).ok().as_deref(), fifo);
+                            extra_env.push((var.to_string(), Some(merged)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let status_code = spawn_and_forward_signals(
-        &opts.command,
+        &effective_command,
+        opts.arg0.as_deref(),
         qos,
         opts.no_taskpolicy,
         Some(SlotEnv {
             slot_id,
             role,
             task_epoch_ms: Some(resolved_epoch_ms),
+            extra_env,
         }),
     )?;
     // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
@@ -317,8 +366,32 @@ fn resolve_taskpolicy_invocation(bin: &Path, qos: QosTier) -> Option<Vec<&'stati
     }
 }
 
+fn apply_slot_env(cmd: &mut Command, slot_env: Option<&SlotEnv<'_>>) {
+    if let Some(env_meta) = slot_env {
+        cmd.env(ENV_ACTIVE, "1");
+        cmd.env(ENV_ROLE, env_meta.role);
+        if let Some(slot_id) = env_meta.slot_id {
+            cmd.env(ENV_SLOT_ID, slot_id.to_string());
+        }
+        if let Some(epoch_ms) = env_meta.task_epoch_ms {
+            cmd.env(ENV_TASK_EPOCH, epoch_ms.to_string());
+        }
+        for (key, value) in &env_meta.extra_env {
+            match value {
+                Some(val) => {
+                    cmd.env(key, val);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+    }
+}
+
 fn spawn_and_forward_signals(
     command: &[String],
+    arg0: Option<&str>,
     qos: QosTier,
     no_taskpolicy: bool,
     slot_env: Option<SlotEnv<'_>>,
@@ -339,6 +412,9 @@ fn spawn_and_forward_signals(
 
     let build_direct = || {
         let mut c = Command::new(&command[0]);
+        if let Some(name) = arg0 {
+            c.arg0(name);
+        }
         c.args(&command[1..]);
         c
     };
@@ -353,16 +429,7 @@ fn spawn_and_forward_signals(
         build_direct()
     };
 
-    if let Some(ref env_meta) = slot_env {
-        cmd.env(ENV_ACTIVE, "1");
-        cmd.env(ENV_ROLE, env_meta.role);
-        if let Some(slot_id) = env_meta.slot_id {
-            cmd.env(ENV_SLOT_ID, slot_id.to_string());
-        }
-        if let Some(epoch_ms) = env_meta.task_epoch_ms {
-            cmd.env(ENV_TASK_EPOCH, epoch_ms.to_string());
-        }
-    }
+    apply_slot_env(&mut cmd, slot_env.as_ref());
 
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -378,16 +445,7 @@ fn spawn_and_forward_signals(
                 "resource-gate: warning: failed to launch taskpolicy ({err}); executing command directly"
             );
             let mut fallback = build_direct();
-            if let Some(ref env_meta) = slot_env {
-                fallback.env(ENV_ACTIVE, "1");
-                fallback.env(ENV_ROLE, env_meta.role);
-                if let Some(slot_id) = env_meta.slot_id {
-                    fallback.env(ENV_SLOT_ID, slot_id.to_string());
-                }
-                if let Some(epoch_ms) = env_meta.task_epoch_ms {
-                    fallback.env(ENV_TASK_EPOCH, epoch_ms.to_string());
-                }
-            }
+            apply_slot_env(&mut fallback, slot_env.as_ref());
             fallback
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())

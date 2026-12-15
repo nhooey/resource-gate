@@ -1,0 +1,30 @@
+schema_version: 1
+shim_dir: /tmp/rg-shims
+shims:
+  my-nix:
+    subcommands:
+      - build
+      - [flake, check]
+    value_flags:
+      --option: 2
+    class: normal
+    allow_backfill: false
+    inject_jobserver: false
+    env_by_role:
+      primary:
+        NIX_CONFIG: "max-jobs = 2\ncores = 8"
+  my-cargo:
+    subcommands: [build, test]
+    allow_backfill: true
+    inject_jobserver: true
+    env_by_role:
+      primary:
+        RUST_TEST_THREADS: "${SLOTS}"
+        CARGO_BUILD_JOBS: null
+      backfill:
+        RUST_TEST_THREADS: "${SLOTS}"
+    args_by_role:
+      primary: ["--color=never"]
+  my-make:
+    match_all: true
+    inject_jobserver: true
