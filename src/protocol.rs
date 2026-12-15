@@ -1,6 +1,6 @@
 use crate::core::{
-    HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, QosTier,
-    QueuedRequest, TelemetrySnapshot, ThermalState,
+    HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, PriorityClass,
+    QosTier, QueuedRequest, TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,10 @@ pub enum ClientRequest {
     Acquire {
         pid: u32,
         command: String,
+        #[serde(default)]
+        priority_class: PriorityClass,
+        #[serde(default)]
+        task_epoch_ms: Option<u64>,
     },
     TryAcquireIdle {
         pid: u32,

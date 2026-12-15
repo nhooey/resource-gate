@@ -1,8 +1,8 @@
 use crate::core::{
     Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig, HysteresisDurations,
     LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
-    QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy, SwapHeadroomBands, SwapinBands,
-    SwapoutBands, ThermalPolicyConfig,
+    PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy,
+    SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -442,6 +442,79 @@ impl Default for StarvationSection {
     }
 }
 
+/// Generic default process names where task-epoch ancestor walks stop.
+pub const DEFAULT_ANCESTOR_STOP_LIST: &[&str] = &[
+    "launchd", "systemd", "init", "login", "sshd", "tmux", "screen", "zsh", "bash", "fish", "sh",
+    "dash",
+];
+
+fn default_ancestor_stop_list() -> Vec<String> {
+    DEFAULT_ANCESTOR_STOP_LIST
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_aging_enabled() -> bool {
+    true
+}
+
+fn default_aging_interval() -> Duration {
+    Duration::from_secs(120)
+}
+
+fn default_max_aging_promotions() -> u8 {
+    2
+}
+
+/// Priority scheduling, task-epoch ancestor stop list, and anti-starvation aging configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrioritySection {
+    #[serde(default = "default_ancestor_stop_list", alias = "ancestor-stop-list")]
+    pub ancestor_stop_list: Vec<String>,
+    #[serde(
+        default,
+        alias = "extra-ancestor-stop-list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extra_ancestor_stop_list: Vec<String>,
+    #[serde(default = "default_aging_enabled", alias = "aging-enabled")]
+    pub aging_enabled: bool,
+    #[serde(
+        default = "default_aging_interval",
+        alias = "aging-interval",
+        with = "humantime_serde"
+    )]
+    pub aging_interval: Duration,
+    #[serde(
+        default = "default_max_aging_promotions",
+        alias = "max-aging-promotions"
+    )]
+    pub max_aging_promotions: u8,
+}
+
+impl PrioritySection {
+    /// Combined ancestor stop list (`ancestor_stop_list` plus `extra_ancestor_stop_list`).
+    pub fn effective_ancestor_stop_list(&self) -> Vec<String> {
+        let mut combined = self.ancestor_stop_list.clone();
+        combined.extend(self.extra_ancestor_stop_list.iter().cloned());
+        combined
+    }
+}
+
+impl Default for PrioritySection {
+    fn default() -> Self {
+        Self {
+            ancestor_stop_list: default_ancestor_stop_list(),
+            extra_ancestor_stop_list: Vec::new(),
+            aging_enabled: default_aging_enabled(),
+            aging_interval: default_aging_interval(),
+            max_aging_promotions: default_max_aging_promotions(),
+        }
+    }
+}
+
 /// Top-level YAML configuration for `resource-gate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -462,6 +535,7 @@ pub struct Config {
     pub hysteresis: HysteresisSection,
     pub budget: BudgetSection,
     pub starvation: StarvationSection,
+    pub priority: PrioritySection,
 }
 
 impl Default for Config {
@@ -476,6 +550,7 @@ impl Default for Config {
             hysteresis: HysteresisSection::default(),
             budget: BudgetSection::default(),
             starvation: StarvationSection::default(),
+            priority: PrioritySection::default(),
         }
     }
 }
@@ -735,6 +810,11 @@ impl Config {
                 trickle_slots: self.starvation.trickle_slots,
                 allow_in_pressured: self.starvation.states.contains(&PressureState::Pressured),
             },
+            priority: PriorityPolicyConfig {
+                aging_enabled: self.priority.aging_enabled,
+                aging_interval_ms: self.priority.aging_interval.as_millis() as u64,
+                max_aging_promotions: self.priority.max_aging_promotions,
+            },
         }
     }
 }
@@ -991,5 +1071,30 @@ budget:
         let path = default_config_path().expect("XDG config path should resolve");
         assert!(path.ends_with("resource-gate/config.yaml"));
         assert!(!path.to_string_lossy().contains("Application Support"));
+    }
+
+    #[test]
+    fn priority_section_parses_stop_list_and_aging_policy() {
+        let yaml = r#"
+schema_version: 1
+priority:
+  ancestor_stop_list:
+    - launchd
+    - zsh
+  extra_ancestor_stop_list:
+    - custom-runner
+  aging_enabled: true
+  aging_interval: 45s
+  max_aging_promotions: 3
+"#;
+        let cfg = Config::from_yaml_str(yaml).expect("priority YAML should load");
+        assert_eq!(
+            cfg.priority.effective_ancestor_stop_list(),
+            vec!["launchd", "zsh", "custom-runner"]
+        );
+        let policy = cfg.to_policy_config();
+        assert!(policy.priority.aging_enabled);
+        assert_eq!(policy.priority.aging_interval_ms, 45_000);
+        assert_eq!(policy.priority.max_aging_promotions, 3);
     }
 }
