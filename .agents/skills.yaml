@@ -1,0 +1,4 @@
+# Reconcile project AI skills: nix run github:nhooey/agent-skills-nix#reconcile
+family:
+  - applications
+  - rust

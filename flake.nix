@@ -70,15 +70,15 @@
             );
         };
         darwinModules = {
-          default = import ./nix/darwin-module.nix self;
-          idle-maintenance = import ./nix/darwin-idle-maintenance.nix self;
+          default = import ./nix/modules/darwin.nix self;
+          idle-maintenance = import ./nix/modules/darwin-idle-maintenance.nix self;
         };
         nixosModules = {
-          idle-maintenance = import ./nix/nixos-idle-maintenance.nix self;
+          idle-maintenance = import ./nix/modules/nixos-idle-maintenance.nix self;
         };
         homeManagerModules = {
-          default = import ./nix/home-module.nix self;
-          idle-maintenance = import ./nix/home-idle-maintenance.nix self;
+          default = import ./nix/modules/home-manager.nix self;
+          idle-maintenance = import ./nix/modules/home-idle-maintenance.nix self;
         };
       };
 
