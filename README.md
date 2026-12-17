@@ -53,3 +53,9 @@ cargo clippy --all-targets -- -D warnings
 nix fmt
 nix flake check
 ```
+
+For structural analysis (`ast-grep`, `cargo-machete`, `cargo-modules`, `nix-tree`), enter the opt-in analysis shell:
+
+```bash
+nix develop .#analysis
+```

@@ -24,6 +24,7 @@ There is no hosted CI.
 Stage new files before running Nix checks, because Nix evaluates only tracked files.
 
 - `nix develop`: enters the dev shell with `cargo`, `cargo-nextest`, `clippy`, `rustc`, and `rustfmt`.
+- `nix develop .#analysis`: enters the opt-in structural analysis shell with `ast-grep`, `cargo-machete`, `cargo-modules`, and `nix-tree`.
 - `cargo test`: runs unit and integration tests.
 - `cargo clippy --all-targets -- -D warnings`: runs Clippy with warnings denied.
 - `nix fmt`: formats Nix (`nixfmt`) and Rust (`rustfmt`) via `treefmt-nix`.
