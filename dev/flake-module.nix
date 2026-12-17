@@ -379,56 +379,95 @@
         };
       };
 
-      devshells.default = {
-        name = "resource-gate";
-        motd = "resource-gate devshell — run `menu` to list commands.";
-        packages = [
-          pkgs.cargo
-          pkgs.cargo-nextest
-          pkgs.clippy
-          pkgs.rustc
-          pkgs.rustfmt
-        ]
-        ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-          pkgs.libiconv
-        ];
-        commands = [
-          # build
-          {
-            category = "build";
-            name = "build";
-            help = "Build the resource-gate crate";
-            command = "cargo build";
-          }
+      devshells = {
+        default = {
+          name = "resource-gate";
+          motd = "resource-gate devshell — run `menu` to list commands.";
+          packages = [
+            pkgs.cargo
+            pkgs.cargo-nextest
+            pkgs.clippy
+            pkgs.rustc
+            pkgs.rustfmt
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            pkgs.libiconv
+          ];
+          commands = [
+            # build
+            {
+              category = "build";
+              name = "build";
+              help = "Build the resource-gate crate";
+              command = "cargo build";
+            }
 
-          # check
-          {
-            category = "check";
-            name = "clippy";
-            help = "Run clippy with warnings denied";
-            command = "cargo clippy --all-targets -- -D warnings";
-          }
-          {
-            category = "check";
-            name = "fmt";
-            help = "Format Nix and Rust files";
-            command = "nix fmt";
-          }
-          {
-            category = "check";
-            name = "tests";
-            help = "Run unit and integration tests";
-            command = "cargo test";
-          }
+            # check
+            {
+              category = "check";
+              name = "clippy";
+              help = "Run clippy with warnings denied";
+              command = "cargo clippy --all-targets -- -D warnings";
+            }
+            {
+              category = "check";
+              name = "fmt";
+              help = "Format Nix and Rust files";
+              command = "nix fmt";
+            }
+            {
+              category = "check";
+              name = "tests";
+              help = "Run unit and integration tests";
+              command = "cargo test";
+            }
 
-          # maintenance
-          {
-            category = "maintenance";
-            name = "update-flake";
-            help = "Update flake.lock inputs";
-            command = "nix flake update";
-          }
-        ];
+            # maintenance
+            {
+              category = "maintenance";
+              name = "update-flake";
+              help = "Update flake.lock inputs";
+              command = "nix flake update";
+            }
+          ];
+        };
+
+        # Opt-in structural analysis shell kept separate from devshells.default
+        # so routine direnv activation stays lean.
+        analysis = {
+          name = "resource-gate-analysis";
+          motd = "resource-gate analysis devshell — run `menu` to list commands.";
+          packages = [
+            pkgs.cargo
+            pkgs.rustc
+          ]
+          ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+            pkgs.libiconv
+          ];
+          commands = [
+            # analysis
+            {
+              category = "analysis";
+              help = "Search code structurally by AST pattern";
+              package = pkgs.ast-grep;
+            }
+            {
+              category = "analysis";
+              help = "Detect unused Cargo dependencies";
+              package = pkgs.cargo-machete;
+            }
+            {
+              category = "analysis";
+              help = "Inspect Rust module trees and dependency graphs";
+              package = pkgs.cargo-modules;
+            }
+            {
+              category = "analysis";
+              help = "Explore Nix derivation and runtime closures";
+              package = pkgs.nix-tree;
+            }
+          ];
+        };
       };
     };
 }
