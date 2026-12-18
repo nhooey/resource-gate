@@ -17,9 +17,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,14 +58,42 @@ enum DaemonCommand {
     Shutdown,
 }
 
+type StatusSignal = Arc<(Mutex<u64>, Condvar)>;
+
+struct DaemonChannels {
+    shutdown: Arc<AtomicBool>,
+    tx: Sender<DaemonCommand>,
+    rx: Receiver<DaemonCommand>,
+    ready: Option<mpsc::SyncSender<io::Result<()>>>,
+    status_signal: Option<StatusSignal>,
+}
+
 /// Handle returned when running the daemon in background (used by integration tests).
 pub struct DaemonHandle {
     shutdown: Arc<AtomicBool>,
     tx: Sender<DaemonCommand>,
+    status_signal: StatusSignal,
     join: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
 impl DaemonHandle {
+    /// Current monotonic counter of `status.json` snapshots written by the daemon.
+    pub fn status_seq(&self) -> u64 {
+        let (lock, _) = &*self.status_signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until the daemon writes a `status.json` snapshot newer than `seen_seq`
+    /// or `timeout` elapses. Returns `Some(new_seq)` on update, `None` on timeout.
+    pub fn wait_for_status_update(&self, seen_seq: u64, timeout: Duration) -> Option<u64> {
+        let (lock, cvar) = &*self.status_signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |seq| *seq == seen_seq)
+            .unwrap_or_else(|e| e.into_inner());
+        (*guard != seen_seq).then_some(*guard)
+    }
+
     pub fn stop(mut self) -> io::Result<()> {
         self.shutdown.store(true, Ordering::SeqCst);
         let _ = self.tx.send(DaemonCommand::Shutdown);
@@ -127,23 +155,20 @@ pub fn spawn_daemon_with_controllers(
     let shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let status_signal: StatusSignal = Arc::new((Mutex::new(0), Condvar::new()));
 
-    let shutdown_clone = shutdown.clone();
-    let tx_clone = tx.clone();
+    let channels = DaemonChannels {
+        shutdown: shutdown.clone(),
+        tx: tx.clone(),
+        rx,
+        ready: Some(ready_tx),
+        status_signal: Some(status_signal.clone()),
+    };
 
     let join = thread::Builder::new()
         .name("resource-gate-daemon".to_string())
         .spawn(move || {
-            run_daemon_inner(
-                config,
-                telemetry,
-                idle_telemetry,
-                process_tree,
-                shutdown_clone,
-                tx_clone,
-                rx,
-                Some(ready_tx),
-            )
+            run_daemon_inner(config, telemetry, idle_telemetry, process_tree, channels)
         })?;
 
     ready_rx
@@ -153,6 +178,7 @@ pub fn spawn_daemon_with_controllers(
     Ok(DaemonHandle {
         shutdown,
         tx,
+        status_signal,
         join: Some(join),
     })
 }
@@ -190,24 +216,44 @@ where
         telemetry,
         idle_telemetry,
         process_tree,
-        shutdown,
-        tx,
-        rx,
-        None,
+        DaemonChannels {
+            shutdown,
+            tx,
+            rx,
+            ready: None,
+            status_signal: None,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn publish_status(
+    status_file: &Path,
+    snapshot: &StatusSnapshot,
+    status_signal: Option<&StatusSignal>,
+) {
+    let _ = write_status_atomic(status_file, snapshot);
+    if let Some(signal) = status_signal {
+        let (lock, cvar) = &**signal;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
 fn run_daemon_inner(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
     idle_telemetry: Arc<dyn IdleTelemetry>,
     process_tree: Arc<dyn ProcessTreeController>,
-    shutdown: Arc<AtomicBool>,
-    tx: Sender<DaemonCommand>,
-    rx: Receiver<DaemonCommand>,
-    ready: Option<mpsc::SyncSender<io::Result<()>>>,
+    channels: DaemonChannels,
 ) -> io::Result<()> {
+    let DaemonChannels {
+        shutdown,
+        tx,
+        rx,
+        ready,
+        status_signal,
+    } = channels;
     if let Some(parent) = config.paths.socket_path.parent() {
         ensure_runtime_dir(parent)?;
     }
@@ -273,7 +319,7 @@ fn run_daemon_inner(
         last_idle_sample,
         topology,
     );
-    let _ = write_status_atomic(&config.paths.status_file, &snapshot);
+    publish_status(&config.paths.status_file, &snapshot, status_signal.as_ref());
 
     if let Some(r) = ready {
         let _ = r.send(Ok(()));
@@ -630,7 +676,7 @@ fn run_daemon_inner(
             last_idle_sample,
             topology,
         );
-        let _ = write_status_atomic(&config.paths.status_file, &snapshot);
+        publish_status(&config.paths.status_file, &snapshot, status_signal.as_ref());
 
         dispatch_events(&clients, pending_events, &granted_fifos, &last_sample);
         if let Some((reply, msg)) = direct_reply {
