@@ -25,6 +25,66 @@
       };
       resource-gate = self.packages.${system}.resource-gate;
       idle-maintenance = self.packages.${system}.idle-maintenance;
+
+      mkAttrsOption = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = { };
+      };
+
+      darwinStubModule = {
+        options.launchd = {
+          user.agents = mkAttrsOption;
+          daemons = mkAttrsOption;
+        };
+      };
+
+      nixosStubModule = {
+        options.systemd = {
+          services = mkAttrsOption;
+          timers = mkAttrsOption;
+        };
+      };
+
+      mkHomeStubModule = homeDirectory: {
+        options = {
+          home.homeDirectory = lib.mkOption {
+            type = lib.types.str;
+            default = homeDirectory;
+          };
+          launchd.agents = mkAttrsOption;
+          systemd.user = {
+            services = mkAttrsOption;
+            timers = mkAttrsOption;
+          };
+        };
+      };
+
+      pkgsForHostPlatform =
+        platform:
+        pkgs
+        // {
+          stdenv = pkgs.stdenv // {
+            hostPlatform = pkgs.stdenv.hostPlatform // platform;
+          };
+        };
+
+      evalModuleWith =
+        {
+          stub,
+          module,
+          config,
+          modulePkgs ? pkgs,
+        }:
+        lib.evalModules {
+          specialArgs = {
+            pkgs = modulePkgs;
+          };
+          modules = [
+            stub
+            module
+            config
+          ];
+        };
     in
     {
       checks = craneChecks.checks // {
@@ -32,58 +92,38 @@
 
         nix-modules-eval =
           let
-            darwinEval = lib.evalModules {
-              specialArgs = { inherit pkgs; };
-              modules = [
-                {
-                  options.launchd.user.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.darwinModules.default
-                {
-                  services.resource-gate = {
-                    enable = true;
-                    package = resource-gate;
-                    settings = {
-                      sampling = {
-                        tick = "2s";
-                        rate_window = "15s";
-                        warmup = "5s";
-                      };
-                      memory.swapin_mib_per_s.elevated = {
-                        enter = 6;
-                        exit = 2;
-                      };
+            darwinEval = evalModuleWith {
+              stub = darwinStubModule;
+              module = self.darwinModules.default;
+              config = {
+                services.resource-gate = {
+                  enable = true;
+                  package = resource-gate;
+                  settings = {
+                    sampling = {
+                      tick = "2s";
+                      rate_window = "15s";
+                      warmup = "5s";
+                    };
+                    memory.swapin_mib_per_s.elevated = {
+                      enter = 6;
+                      exit = 2;
                     };
                   };
-                }
-              ];
+                };
+              };
             };
 
-            homeEval = lib.evalModules {
-              specialArgs = { inherit pkgs; };
-              modules = [
-                {
-                  options.home.homeDirectory = lib.mkOption {
-                    type = lib.types.str;
-                    default = "/Users/test";
-                  };
-                  options.launchd.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.homeManagerModules.default
-                {
-                  services.resource-gate = {
-                    enable = true;
-                    package = resource-gate;
-                    settings = { };
-                  };
-                }
-              ];
+            homeEval = evalModuleWith {
+              stub = mkHomeStubModule "/Users/test";
+              module = self.homeManagerModules.default;
+              config = {
+                services.resource-gate = {
+                  enable = true;
+                  package = resource-gate;
+                  settings = { };
+                };
+              };
             };
 
             darwinSvc = darwinEval.config.launchd.user.agents.resource-gate.serviceConfig;
@@ -125,174 +165,60 @@
               };
             };
 
-            darwinMaintEval = lib.evalModules {
-              specialArgs = { inherit pkgs; };
-              modules = [
-                {
-                  options.launchd.user.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.launchd.daemons = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.darwinModules.idle-maintenance
-                {
-                  services.idle-maintenance = {
-                    enable = true;
-                    package = resource-gate;
-                    maintenancePackage = idle-maintenance;
-                    minHumanIdle = "10m";
-                    requireAcPower = true;
-                    lowDiskThresholdGib = 40;
-                    tasks = sampleTasks;
-                  };
-                }
-              ];
+            baseMaintConfig = {
+              enable = true;
+              package = resource-gate;
+              maintenancePackage = idle-maintenance;
+              lowDiskThresholdGib = 40;
+              tasks = sampleTasks;
             };
 
-            darwinDaemonEval = lib.evalModules {
-              specialArgs = { inherit pkgs; };
-              modules = [
-                {
-                  options.launchd.user.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.launchd.daemons = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.darwinModules.idle-maintenance
-                {
-                  services.idle-maintenance = {
-                    enable = true;
-                    systemDaemon = true;
-                    package = resource-gate;
-                    maintenancePackage = idle-maintenance;
-                    lowDiskThresholdGib = 40;
-                    tasks = sampleTasks;
-                  };
-                }
-              ];
-            };
-
-            nixosMaintEval = lib.evalModules {
-              specialArgs = { inherit pkgs; };
-              modules = [
-                {
-                  options.systemd.services = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.systemd.timers = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.nixosModules.idle-maintenance
-                {
-                  services.idle-maintenance = {
-                    enable = true;
-                    package = resource-gate;
-                    maintenancePackage = idle-maintenance;
-                    minHumanIdle = "10m";
-                    requireAcPower = true;
-                    lowDiskThresholdGib = 40;
-                    tasks = sampleTasks;
-                  };
-                }
-              ];
-            };
-
-            hmDarwinEval = lib.evalModules {
-              specialArgs = {
-                pkgs = pkgs // {
-                  stdenv = pkgs.stdenv // {
-                    hostPlatform = pkgs.stdenv.hostPlatform // {
-                      isDarwin = true;
-                      isLinux = false;
-                    };
-                  };
-                };
+            darwinMaintEval = evalModuleWith {
+              stub = darwinStubModule;
+              module = self.darwinModules.idle-maintenance;
+              config.services.idle-maintenance = baseMaintConfig // {
+                minHumanIdle = "10m";
+                requireAcPower = true;
               };
-              modules = [
-                {
-                  options.home.homeDirectory = lib.mkOption {
-                    type = lib.types.str;
-                    default = "/Users/example";
-                  };
-                  options.launchd.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.systemd.user.services = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.systemd.user.timers = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.homeManagerModules.idle-maintenance
-                {
-                  services.idle-maintenance = {
-                    enable = true;
-                    package = resource-gate;
-                    maintenancePackage = idle-maintenance;
-                    lowDiskThresholdGib = 40;
-                    tasks = sampleTasks;
-                  };
-                }
-              ];
             };
 
-            hmLinuxEval = lib.evalModules {
-              specialArgs = {
-                pkgs = pkgs // {
-                  stdenv = pkgs.stdenv // {
-                    hostPlatform = pkgs.stdenv.hostPlatform // {
-                      isDarwin = false;
-                      isLinux = true;
-                    };
-                  };
-                };
+            darwinDaemonEval = evalModuleWith {
+              stub = darwinStubModule;
+              module = self.darwinModules.idle-maintenance;
+              config.services.idle-maintenance = baseMaintConfig // {
+                systemDaemon = true;
               };
-              modules = [
-                {
-                  options.home.homeDirectory = lib.mkOption {
-                    type = lib.types.str;
-                    default = "/home/example";
-                  };
-                  options.launchd.agents = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.systemd.user.services = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                  options.systemd.user.timers = lib.mkOption {
-                    type = lib.types.attrsOf lib.types.anything;
-                    default = { };
-                  };
-                }
-                self.homeManagerModules.idle-maintenance
-                {
-                  services.idle-maintenance = {
-                    enable = true;
-                    package = resource-gate;
-                    maintenancePackage = idle-maintenance;
-                    requireAcPower = true;
-                    lowDiskThresholdGib = 40;
-                    tasks = sampleTasks;
-                  };
-                }
-              ];
+            };
+
+            nixosMaintEval = evalModuleWith {
+              stub = nixosStubModule;
+              module = self.nixosModules.idle-maintenance;
+              config.services.idle-maintenance = baseMaintConfig // {
+                minHumanIdle = "10m";
+                requireAcPower = true;
+              };
+            };
+
+            hmDarwinEval = evalModuleWith {
+              modulePkgs = pkgsForHostPlatform {
+                isDarwin = true;
+                isLinux = false;
+              };
+              stub = mkHomeStubModule "/Users/example";
+              module = self.homeManagerModules.idle-maintenance;
+              config.services.idle-maintenance = baseMaintConfig;
+            };
+
+            hmLinuxEval = evalModuleWith {
+              modulePkgs = pkgsForHostPlatform {
+                isDarwin = false;
+                isLinux = true;
+              };
+              stub = mkHomeStubModule "/home/example";
+              module = self.homeManagerModules.idle-maintenance;
+              config.services.idle-maintenance = baseMaintConfig // {
+                requireAcPower = true;
+              };
             };
 
             darwinSvc = darwinMaintEval.config.launchd.user.agents.idle-maintenance.serviceConfig;
